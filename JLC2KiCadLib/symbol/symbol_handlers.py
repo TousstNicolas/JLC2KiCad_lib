@@ -8,6 +8,11 @@ RELATIVE_OFFSET = 0.254
 ABSOLUTE_OFFSET_X = 101.6
 ABSOLUTE_OFFSET_Y = -63.5
 
+# KiCad draws the other part of the circle instead of an arc over 180° when it reads the
+# file version we generate. As it rounds the coordinates, this also happens to some arcs
+# of exactly 180°. The arcs over this angle are therefore drawn as two smaller ones.
+MAX_ARC_ANGLE = math.radians(175)
+
 __all__ = [
     "handlers",
     "h_R",
@@ -397,44 +402,34 @@ def h_A(data, translation, kicad_symbol):
     elif sweep_flag == 1 and dtheta < 0:
         dtheta += 2 * math.pi
 
-    # Calculate midpoint angle
-    mid_angle = theta1 + dtheta / 2
-
     def point_at(angle):
         return (
             cx + rx * math.cos(angle) * cos_rot - ry * math.sin(angle) * sin_rot,
             cy + rx * math.cos(angle) * sin_rot + ry * math.sin(angle) * cos_rot,
         )
 
-    # Calculate midpoint coordinates
-    x_mid, y_mid = point_at(mid_angle)
-
-    # Convert to KiCad coordinates (mil to mm and apply translation)
-    x1_mm = mil2mm(x1 - translation[0])
-    y1_mm = -mil2mm(y1 - translation[1])
-    x2_mm = mil2mm(x2 - translation[0])
-    y2_mm = -mil2mm(y2 - translation[1])
-    x_mid_mm = mil2mm(x_mid - translation[0])
-    y_mid_mm = -mil2mm(y_mid - translation[1])
+    def to_kicad(point):
+        # Convert to KiCad coordinates (mil to mm and apply translation)
+        return mil2mm(point[0] - translation[0]), -mil2mm(point[1] - translation[1])
 
     # The arc can bulge past its start, mid and end points : sample it.
-    # The whole circle is used over 180°, as KiCad draws the other part of the circle
-    # instead of the arc when it reads the file version we generate.
-    extent = dtheta if abs(dtheta) <= math.pi else 2 * math.pi
-    samples = [point_at(theta1 + extent * i / 32) for i in range(33)]
-    kicad_symbol.graphics.append(
-        bounding_box(
-            [
-                (mil2mm(x - translation[0]), -mil2mm(y - translation[1]))
-                for x, y in samples
-            ]
-        )
-    )
-    kicad_symbol.drawing += f"""
+    samples = [point_at(theta1 + dtheta * i / 32) for i in range(33)]
+    kicad_symbol.graphics.append(bounding_box([to_kicad(p) for p in samples]))
+
+    # Start, mid and end points of each of the arcs, that share their ends
+    count = 2 if abs(dtheta) > MAX_ARC_ANGLE else 1
+    points = [
+        (x1, y1),
+        *[point_at(theta1 + dtheta * i / (2 * count)) for i in range(1, 2 * count)],
+        (x2, y2),
+    ]
+    for i in range(0, 2 * count, 2):
+        start, mid, end = (to_kicad(point) for point in points[i : i + 3])
+        kicad_symbol.drawing += f"""
       (arc
-        (start {x1_mm} {y1_mm})
-        (mid {x_mid_mm} {y_mid_mm})
-        (end {x2_mm} {y2_mm})
+        (start {start[0]} {start[1]})
+        (mid {mid[0]} {mid[1]})
+        (end {end[0]} {end[1]})
         (stroke (width 0) (type default) (color 0 0 0 0))
         (fill (type none))
       )"""

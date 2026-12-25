@@ -23,6 +23,10 @@ supported_value_types = [
     "Frequency",
 ]  # define which attribute/value from JLCPCB/LCSC will be added in the "value" field
 
+# In EasyEDA units, 10 of them are 2.54 mm
+PIN_GRID = 5
+MAX_ORIGIN_DISTANCE = 100
+
 
 def extract_datasheet_link(data, fallback=""):
     """
@@ -105,6 +109,40 @@ def get_reference_prefix(package_pre, symbol_pre):
     if package_prefix in ("", "U"):
         return symbol_prefix or "U"
     return package_prefix
+
+
+def get_symbol_origin(symbol_data):
+    """
+    Return the (x, y) EasyEDA coordinates to use as the origin of the KiCad symbol, from
+    the "dataStr" of the EasyEDA symbol.
+
+    This is the origin given by EasyEDA, unless it is far away from the pins. The origin
+    is then a leftover of the EasyEDA canvas (e.g. C46550402, C3019067), and the center
+    of the pins is used instead.
+    """
+    origin = (symbol_data["head"]["x"], symbol_data["head"]["y"])
+
+    pins = [
+        (float(args[4]), float(args[5]))
+        for args in (line.split("~") for line in symbol_data["shape"])
+        if args[0] == "P"
+    ]
+    if not pins:
+        return origin
+
+    bounds = [(min(axis), max(axis)) for axis in zip(*pins)]
+    if all(
+        low - MAX_ORIGIN_DISTANCE <= position <= high + MAX_ORIGIN_DISTANCE
+        for position, (low, high) in zip(origin, bounds)
+    ):
+        return origin
+
+    # Stay a whole number of grid steps away from the first pin, to keep the pins on the
+    # KiCad grid
+    return tuple(
+        pin + round(((low + high) / 2 - pin) / PIN_GRID) * PIN_GRID
+        for pin, (low, high) in zip(pins[0], bounds)
+    )
 
 
 def create_symbol(
@@ -197,6 +235,7 @@ def create_symbol(
 
         kicad_symbol.drawing += f'''\n    (symbol "{component_title}_1"'''
 
+        translation = get_symbol_origin(data["result"]["dataStr"])
         for line in symbol_shape:
             args = [i for i in line.split("~")]  # split arguments
             model = args[0]
@@ -206,10 +245,7 @@ def create_symbol(
             else:
                 handlers.get(model)(
                     data=args[1:],
-                    translation=(
-                        data["result"]["dataStr"]["head"]["x"],
-                        data["result"]["dataStr"]["head"]["y"],
-                    ),
+                    translation=translation,
                     kicad_symbol=kicad_symbol,
                 )
         kicad_symbol.drawing += """\n    )"""
