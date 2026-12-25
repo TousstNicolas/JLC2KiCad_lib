@@ -24,6 +24,23 @@ def _snap_to_grid(value, grid=CRTYD_GRID):
     return round(round(value / grid) * grid, 6)
 
 
+class FootprintFileHandler(KicadFileHandler):
+    """
+    KicadFileHandler that only draws the outline of the polygons on Cmts.User.
+
+    These are the component body and its pins, which would hide what is under them if
+    they were filled. Polygons on the other layers (copper, mask, silkscreen...) are
+    left untouched.
+    """
+
+    def _serialize_Polygon(self, node):
+        sexpr = super()._serialize_Polygon(node)
+        if node.layer == "Cmts.User":
+            # Do not use "hatch" here : KiCad 9 and older fail to open the footprint
+            sexpr.append(["fill", "none"])
+        return sexpr
+
+
 @dataclass
 class FootprintInfo:
     max_X: float = -10000
@@ -194,7 +211,7 @@ def create_footprint(
         os.makedirs(f"{output_dir}/{footprint_lib}")
 
     # output kicad model
-    file_handler = KicadFileHandler(kicad_mod)
+    file_handler = FootprintFileHandler(kicad_mod)
     file_handler.writeFile(f"{output_dir}/{footprint_lib}/{footprint_name}.kicad_mod")
     logging.info(f"Created '{output_dir}/{footprint_lib}/{footprint_name}.kicad_mod'")
 
