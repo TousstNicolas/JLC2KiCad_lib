@@ -14,6 +14,10 @@ class FakeKicadSymbol:
     pinNamesHide = "(pin_names hide)"
     pinNumbersHide = "(pin_numbers hide)"
 
+    def __init__(self):
+        self.graphics = []
+        self.pins = []
+
 
 # Real "P" line data for a HR911130A (C54408) MDI0+ pin, split on "~" with
 # the leading "P" element removed. data[2] ("MDI0+") duplicates the pin

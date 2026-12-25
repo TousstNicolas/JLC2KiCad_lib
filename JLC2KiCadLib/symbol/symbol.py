@@ -7,6 +7,7 @@ import urllib.parse
 import requests
 
 from .. import helper
+from .field_layout import format_at, format_justify, layout_fields
 from .symbol_handlers import handlers
 
 template_lib_header = """\
@@ -86,6 +87,26 @@ def extract_datasheet_link(data, fallback=""):
     return fallback
 
 
+def get_reference_prefix(package_pre, symbol_pre):
+    """
+    Return the reference prefix ("R", "Q", "U"...) of a component from the "pre"
+    attributes of its EasyEDA package and symbol, e.g. "Q?".
+
+    The package prefix is used, unless it is the generic "U" that EasyEDA sets on many
+    packages whatever the component is (SOT-23 transistors, connectors, switches...).
+    The symbol prefix is then more accurate. It is not always used, as it can also be
+    a generic "U" when the package has the right prefix (e.g. ferrite bead C281172).
+    """
+    # The units of a multi-unit symbol are numbered after the "?", e.g. "U?.1"
+    package_prefix, symbol_prefix = (
+        (pre or "").split("?")[0].strip() for pre in (package_pre, symbol_pre)
+    )
+
+    if package_prefix in ("", "U"):
+        return symbol_prefix or "U"
+    return package_prefix
+
+
 def create_symbol(
     symbol_component_uuid,
     footprint_name,
@@ -100,6 +121,11 @@ def create_symbol(
         drawing = ""
         pinNamesHide = "(pin_names hide)"
         pinNumbersHide = "(pin_numbers hide)"
+
+        def __init__(self):
+            # extent of the drawing, filled by the handlers to place the fields
+            self.graphics = []
+            self.pins = []
 
     kicad_symbol = kicad_symbol()
 
@@ -124,9 +150,12 @@ def create_symbol(
             datasheet_link = symbol_datasheet
 
         symbol_shape = data["result"]["dataStr"]["shape"]
-        symmbol_prefix = data["result"]["packageDetail"]["dataStr"]["head"]["c_para"][
-            "pre"
-        ].replace("?", "")
+        symmbol_prefix = get_reference_prefix(
+            package_pre=data["result"]["packageDetail"]["dataStr"]["head"][
+                "c_para"
+            ].get("pre"),
+            symbol_pre=data["result"]["dataStr"]["head"]["c_para"].get("pre"),
+        )
         component_title = (
             data["result"]["title"]
             .replace(" ", "_")
@@ -185,28 +214,42 @@ def create_symbol(
                 )
         kicad_symbol.drawing += """\n    )"""
 
+    positions = layout_fields(
+        kicad_symbol,
+        reference=symmbol_prefix,
+        value=ComponentName,
+        hidden_fields=[
+            "LCSC",
+            "Footprint",
+            "Datasheet",
+            *[value_type for value_type, _ in component_types_values],
+        ],
+    )
+
+    # ki_keywords is not a field : KiCad reads it as the keywords of the symbol and
+    # never displays it, so it does not need to be placed
     # ruff: disable [E501]
     template_lib_component = f"""\
   (symbol "{ComponentName}" {kicad_symbol.pinNamesHide} {kicad_symbol.pinNumbersHide} (in_bom yes) (on_board yes)
-    (property "Reference" "{symmbol_prefix}" (id 0) (at 0 1.27 0)
-      (effects (font (size 1.27 1.27)))
+    (property "Reference" "{symmbol_prefix}" (id 0) (at {format_at(positions["Reference"])})
+      (effects (font (size 1.27 1.27)){format_justify(positions["Reference"])})
     )
-    (property "Value" "{ComponentName}" (id 1) (at 0 -2.54 0)
-      (effects (font (size 1.27 1.27)))
+    (property "Value" "{ComponentName}" (id 1) (at {format_at(positions["Value"])})
+      (effects (font (size 1.27 1.27)){format_justify(positions["Value"])})
     )
-    (property "Footprint" "{footprint_name}" (id 2) (at 0 -10.16 0)
+    (property "Footprint" "{footprint_name}" (id 2) (at {format_at(positions["Footprint"])})
       (effects (font (size 1.27 1.27) italic) hide)
     )
-    (property "Datasheet" "{datasheet_link}" (id 3) (at -2.286 0.127 0)
-      (effects (font (size 1.27 1.27)) (justify left) hide)
+    (property "Datasheet" "{datasheet_link}" (id 3) (at {format_at(positions["Datasheet"])})
+      (effects (font (size 1.27 1.27)) hide)
     )
     (property "ki_keywords" "{component_id}" (id 4) (at 0 0 0)
       (effects (font (size 1.27 1.27)) hide)
     )
-    (property "LCSC" "{component_id}" (id 5) (at 0 0 0)
+    (property "LCSC" "{component_id}" (id 5) (at {format_at(positions["LCSC"])})
       (effects (font (size 1.27 1.27)) hide)
     )
-    {get_type_values_properties(6, component_types_values)}{kicad_symbol.drawing}
+    {get_type_values_properties(6, component_types_values, positions)}{kicad_symbol.drawing}
   )
 """
     # ruff: enable [E501]
@@ -238,11 +281,11 @@ def create_symbol(
         )
 
 
-def get_type_values_properties(start_index, component_types_values):
+def get_type_values_properties(start_index, component_types_values, positions):
     # ruff: disable [E501]
     return "\n".join(
         [
-            f"""(property "{type_value[0]}" "{type_value[1]}" (id {start_index + index}) (at 0 0 0)
+            f"""(property "{type_value[0]}" "{type_value[1]}" (id {start_index + index}) (at {format_at(positions[type_value[0]])})
       (effects (font (size 1.27 1.27)) hide)
     )"""
             for index, type_value in enumerate(component_types_values)
