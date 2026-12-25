@@ -1,6 +1,7 @@
 import logging
 import os
 import re
+from math import cos, radians, sin
 
 import requests
 from KicadModTree import Model
@@ -15,6 +16,78 @@ wrl_header = """#VRML V2.0 utf8
 
 def mil2mm(data):
     return float(data) / 3.937
+
+
+def mm2mil(data):
+    return float(data) * 3.937
+
+
+def get_obj_model(component_uuid):
+    """
+    Download the OBJ model. Return its content, or None if it is not available.
+    """
+    try:
+        response = requests.get(
+            f"https://easyeda.com/analyzer/api/3dmodel/{component_uuid}",
+            headers={"User-Agent": helper.get_user_agent()},
+            timeout=60,
+        )
+    except requests.RequestException:
+        logging.exception("request error, no 3D model found")
+        return None
+
+    if response.status_code != requests.codes.ok:
+        logging.error("request error, no 3D model found")
+        return None
+
+    return response.content.decode()
+
+
+def get_model_origin(obj_model, center, bottom, rotation):
+    """
+    Return the position (x, y, z) of the origin of the 3D model, in EasyEDA units.
+
+    EasyEDA does not use the origin of the model, that can be anywhere : it places the
+    center of the model at `center`, and its lowest point at the height `bottom`. The
+    latter is negative for the through-hole components, whose pins go through the board.
+
+    The dimensions of the model are read from the OBJ model, that has the same
+    coordinates (in mm) as the STEP one.
+    """
+    vertices = [
+        [float(coord) for coord in line.split()[1:4]]
+        for line in (obj_model or "").splitlines()
+        if line.startswith("v ")
+    ]
+    if not vertices:
+        logging.warning(
+            "The dimensions of the 3D model are unknown, its position may be wrong"
+        )
+        return center[0], center[1], bottom
+
+    # Rotate the model the same way as KiCad : around the X axis, then Y, then Z
+    x, y, z = zip(*vertices)
+    angle_x, angle_y, angle_z = (radians(float(axis)) for axis in rotation.split(","))
+    y, z = _rotate(y, z, angle_x)
+    z, x = _rotate(z, x, angle_y)
+    x, y = _rotate(x, y, angle_z)
+
+    # The Y axis of the footprint is the opposite of the one of the model
+    return (
+        center[0] - mm2mil((min(x) + max(x)) / 2),
+        center[1] + mm2mil((min(y) + max(y)) / 2),
+        bottom - mm2mil(min(z)),
+    )
+
+
+def _rotate(u, v, angle):
+    """Rotate the points from the u axis to the v axis"""
+    cos_a, sin_a = cos(angle), sin(angle)
+    points = list(zip(u, v))
+    return (
+        [a * cos_a - b * sin_a for a, b in points],
+        [a * sin_a + b * cos_a for a, b in points],
+    )
 
 
 def get_StepModel(
@@ -91,17 +164,13 @@ def get_WrlModel(
     translationY,
     translationZ,
     rotation,
+    obj_model=None,
 ):
+    """`obj_model` is the content of the OBJ model, if it is already downloaded"""
     logging.info("Creating WRL model ...")
 
-    response = requests.get(
-        f"https://easyeda.com/analyzer/api/3dmodel/{component_uuid}",
-        headers={"User-Agent": helper.get_user_agent()},
-    )
-    if response.status_code == requests.codes.ok:
-        text = response.content.decode()
-    else:
-        logging.error("request error, no 3D model found")
+    text = obj_model or get_obj_model(component_uuid)
+    if text is None:
         return ()
 
     wrl_content = wrl_header

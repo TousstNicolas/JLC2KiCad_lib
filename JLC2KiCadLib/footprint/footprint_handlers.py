@@ -15,7 +15,7 @@ from KicadModTree import (
     Vector2D,
 )
 
-from .model3d import get_StepModel, get_WrlModel
+from .model3d import get_model_origin, get_obj_model, get_StepModel, get_WrlModel
 
 __all__ = [
     "handlers",
@@ -523,15 +523,25 @@ def h_SVGNODE(data, kicad_mod, footprint_info):
         logging.exception("footprint handler, h_SVGNODE : failed to parse json data")
         return ()
 
-    c_origin = data["attrs"]["c_origin"].split(",")
+    if not footprint_info.models:
+        return ()
+
+    obj_model = get_obj_model(data["attrs"]["uuid"])
+    x, y, z = get_model_origin(
+        obj_model,
+        center=get_outline_center(data),
+        bottom=float(data["attrs"]["z"]),
+        rotation=data["attrs"]["c_rotation"],
+    )
+
     if "STEP" in footprint_info.models:
         get_StepModel(
             component_uuid=data["attrs"]["uuid"],
             footprint_info=footprint_info,
             kicad_mod=kicad_mod,
-            translationX=float(c_origin[0]),
-            translationY=float(c_origin[1]),
-            translationZ=data["attrs"]["z"],
+            translationX=x,
+            translationY=y,
+            translationZ=z,
             rotation=data["attrs"]["c_rotation"],
         )
 
@@ -540,11 +550,31 @@ def h_SVGNODE(data, kicad_mod, footprint_info):
             component_uuid=data["attrs"]["uuid"],
             footprint_info=footprint_info,
             kicad_mod=kicad_mod,
-            translationX=float(c_origin[0]),
-            translationY=float(c_origin[1]),
-            translationZ=data["attrs"]["z"],
+            translationX=x,
+            translationY=y,
+            translationZ=z,
             rotation=data["attrs"]["c_rotation"],
+            obj_model=obj_model,
         )
+
+
+def get_outline_center(data):
+    """
+    Return the center of the outline of the 3D model, in EasyEDA units.
+
+    It should be c_origin, but this one is wrong for some components : it can be more
+    than one meter away from the footprint (e.g. C20526).
+    """
+    xs, ys = [], []
+    for node in data.get("childNodes") or []:
+        points = node["attrs"].get("points", "").replace(",", " ").split()
+        xs += [float(x) for x in points[0::2]]
+        ys += [float(y) for y in points[1::2]]
+
+    if not xs or not ys:
+        return tuple(float(coord) for coord in data["attrs"]["c_origin"].split(","))
+
+    return (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
 
 
 def h_VIA(data, kicad_mod, footprint_info):
