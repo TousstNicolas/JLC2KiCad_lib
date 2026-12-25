@@ -2,6 +2,8 @@ import logging
 import math
 import re
 
+from .field_layout import Pin, bounding_box, text_width
+
 RELATIVE_OFFSET = 0.254
 ABSOLUTE_OFFSET_X = 101.6
 ABSOLUTE_OFFSET_Y = -63.5
@@ -63,6 +65,7 @@ def h_R(data, translation, kicad_symbol):
     else:
         stroke_style = "default"
 
+    kicad_symbol.graphics.append(bounding_box([(x1_mm, y1_mm), (x2_mm, y2_mm)]))
     kicad_symbol.drawing += f"""
       (rectangle
         (start {x1_mm} {y1_mm})
@@ -81,6 +84,9 @@ def h_E(data, translation, kicad_symbol):
     y1 = -mil2mm(float(data[1]) - translation[1])
     radius = mil2mm(float(data[2]))
 
+    kicad_symbol.graphics.append(
+        bounding_box([(x1 - radius, y1 - radius), (x1 + radius, y1 + radius)])
+    )
     kicad_symbol.drawing += f"""
       (circle
         (center {x1} {y1})
@@ -163,6 +169,9 @@ def h_P(data, translation, kicad_symbol):
     name_size = mil2mm(float(data[16].replace("pt", ""))) if data[16] else 1
     number_size = mil2mm(float(data[24].replace("pt", ""))) if data[24] else 1
 
+    kicad_symbol.pins.append(
+        Pin(x1, y1, rotation, length, pin_name, name_size, pin_number, number_size)
+    )
     kicad_symbol.drawing += f"""
       (pin {electrical_type} line
         (at {x1} {y1} {rotation})
@@ -212,6 +221,13 @@ def h_T(data, translation, kicad_symbol):
     else:
         justify = "left"
 
+    # KiCad draws the text horizontally if its rotation is 0, vertically otherwise
+    width = text_width(text, font_size) * (-1 if justify == "right" else 1)
+    if rotation == 0:
+        extent = [(x1, y1 - font_size), (x1 + width, y1 + font_size)]
+    else:
+        extent = [(x1 - font_size, y1), (x1 + font_size, y1 + width)]
+    kicad_symbol.graphics.append(bounding_box(extent))
     kicad_symbol.drawing += f"""
       (text
         "{text}"
@@ -229,14 +245,17 @@ def h_PL(data, translation, kicad_symbol):
     """
 
     path_string = data[0].split(" ")
-    polypts = []
+    points = []
     for i, _ in enumerate(path_string[::2]):
-        polypts.append(
-            f"(xy {mil2mm(float(path_string[2 * i]) - translation[0])} "
-            f"{-mil2mm(float(path_string[2 * i + 1]) - translation[-1])})"
+        points.append(
+            (
+                mil2mm(float(path_string[2 * i]) - translation[0]),
+                -mil2mm(float(path_string[2 * i + 1]) - translation[-1]),
+            )
         )
-    polystr = "\n          ".join(polypts)
+    polystr = "\n          ".join(f"(xy {x} {y})" for x, y in points)
 
+    kicad_symbol.graphics.append(bounding_box(points))
     kicad_symbol.drawing += f"""
       (polyline
         (pts
@@ -253,15 +272,18 @@ def h_PG(data, translation, kicad_symbol):
     """
 
     path_string = [i for i in data[0].split(" ") if i]
-    polypts = []
+    points = []
     for i, _ in enumerate(path_string[::2]):
-        polypts.append(
-            f"(xy {mil2mm(float(path_string[2 * i]) - translation[0])} "
-            f"{-mil2mm(float(path_string[2 * i + 1]) - translation[1])})"
+        points.append(
+            (
+                mil2mm(float(path_string[2 * i]) - translation[0]),
+                -mil2mm(float(path_string[2 * i + 1]) - translation[1]),
+            )
         )
-    polypts.append(polypts[0])
-    polystr = "\n          ".join(polypts)
+    points.append(points[0])
+    polystr = "\n          ".join(f"(xy {x} {y})" for x, y in points)
 
+    kicad_symbol.graphics.append(bounding_box(points))
     kicad_symbol.drawing += f"""
       (polyline
         (pts
@@ -378,9 +400,14 @@ def h_A(data, translation, kicad_symbol):
     # Calculate midpoint angle
     mid_angle = theta1 + dtheta / 2
 
+    def point_at(angle):
+        return (
+            cx + rx * math.cos(angle) * cos_rot - ry * math.sin(angle) * sin_rot,
+            cy + rx * math.cos(angle) * sin_rot + ry * math.sin(angle) * cos_rot,
+        )
+
     # Calculate midpoint coordinates
-    x_mid = cx + rx * math.cos(mid_angle) * cos_rot - ry * math.sin(mid_angle) * sin_rot
-    y_mid = cy + rx * math.cos(mid_angle) * sin_rot + ry * math.sin(mid_angle) * cos_rot
+    x_mid, y_mid = point_at(mid_angle)
 
     # Convert to KiCad coordinates (mil to mm and apply translation)
     x1_mm = mil2mm(x1 - translation[0])
@@ -390,6 +417,19 @@ def h_A(data, translation, kicad_symbol):
     x_mid_mm = mil2mm(x_mid - translation[0])
     y_mid_mm = -mil2mm(y_mid - translation[1])
 
+    # The arc can bulge past its start, mid and end points : sample it.
+    # The whole circle is used over 180°, as KiCad draws the other part of the circle
+    # instead of the arc when it reads the file version we generate.
+    extent = dtheta if abs(dtheta) <= math.pi else 2 * math.pi
+    samples = [point_at(theta1 + extent * i / 32) for i in range(33)]
+    kicad_symbol.graphics.append(
+        bounding_box(
+            [
+                (mil2mm(x - translation[0]), -mil2mm(y - translation[1]))
+                for x, y in samples
+            ]
+        )
+    )
     kicad_symbol.drawing += f"""
       (arc
         (start {x1_mm} {y1_mm})
@@ -427,21 +467,20 @@ def h_AR(data, translation, kicad_symbol):
     coords = re.split(r"[\s,]+", path_cleaned)
     coords = [c for c in coords if c]
 
-    polypts = []
+    points = []
     for i in range(0, len(coords) - 1, 2):
         x = float(coords[i])
         y = float(coords[i + 1])
-        polypts.append(
-            f"(xy {mil2mm(x - translation[0])} {-mil2mm(y - translation[1])})"
-        )
+        points.append((mil2mm(x - translation[0]), -mil2mm(y - translation[1])))
 
-    if not polypts:
+    if not points:
         return
 
     # Close the polygon
-    polypts.append(polypts[0])
-    polystr = "\n          ".join(polypts)
+    points.append(points[0])
+    polystr = "\n          ".join(f"(xy {x} {y})" for x, y in points)
 
+    kicad_symbol.graphics.append(bounding_box(points))
     kicad_symbol.drawing += f"""
       (polyline
         (pts
