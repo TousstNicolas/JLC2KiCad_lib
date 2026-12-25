@@ -1,9 +1,12 @@
 """
-Unit tests for the fill of the footprint polygons.
+Unit tests for the fill and the line of the footprint polygons.
 
 EasyEDA draws the component body and its pins as filled regions, imported on
 Cmts.User. They must not be filled there, as they would hide the pads, silkscreen and
 texts under them.
+
+The filled regions of EasyEDA have no line. The ones on the copper, paste and mask
+layers must not get one, as it would make them larger.
 """
 
 import re
@@ -12,7 +15,7 @@ import pytest
 from KicadModTree import Footprint, Pad, Polygon
 
 from JLC2KiCadLib.footprint.footprint import FootprintFileHandler, FootprintInfo
-from JLC2KiCadLib.footprint.footprint_handlers import h_SOLIDREGION, mil2mm
+from JLC2KiCadLib.footprint.footprint_handlers import h_RECT, h_SOLIDREGION, mil2mm
 
 SQUARE = [(0, 0), (1, 0), (1, 1), (0, 1)]
 
@@ -42,11 +45,63 @@ def test_component_shape_is_not_filled(easyeda_layer):
     "easyeda_layer, region_type",
     [("1", "solid"), ("3", "solid"), ("5", "solid"), ("7", "solid"), ("1", "npth")],
 )
-def test_polygons_on_other_layers_are_untouched(easyeda_layer, region_type):
+def test_polygons_on_other_layers_are_filled(easyeda_layer, region_type):
     content = solid_region(easyeda_layer, region_type)
 
     assert content.count("(fp_poly") == 1
     assert "fill" not in content
+
+
+@pytest.mark.parametrize(
+    "easyeda_layer, layer",
+    [
+        ("1", "F.Cu"),
+        ("2", "B.Cu"),
+        ("5", "F.Paste"),
+        ("6", "B.Paste"),
+        ("7", "F.Mask"),
+        ("8", "B.Mask"),
+    ],
+)
+def test_regions_have_no_line_on_the_exact_layers(easyeda_layer, layer):
+    assert f"(layer {layer}) (width 0))" in solid_region(easyeda_layer)
+
+
+@pytest.mark.parametrize(
+    "easyeda_layer, region_type, end",
+    [
+        ("3", "solid", "(layer F.SilkS) (width 0.12))"),
+        ("12", "solid", "(layer F.Fab) (width 0.1))"),
+        ("1", "npth", "(layer Edge.Cuts) (width 0.15))"),
+    ],
+)
+def test_regions_keep_their_line_on_the_other_layers(easyeda_layer, region_type, end):
+    assert end in solid_region(easyeda_layer, region_type)
+
+
+def rectangle(layer, width):
+    """Serialize a footprint with a rectangle of 2 x 1 mm on the given EasyEDA layer"""
+    kicad_mod = Footprint("test")
+    data = ["0", "0", "7.874", "3.937", layer, "gge1", "0", width]
+    h_RECT(data, kicad_mod, FootprintInfo())
+    return serialize(kicad_mod)
+
+
+def test_filled_rectangle_has_its_exact_size_on_the_paste_layer():
+    content = rectangle("5", "0")
+
+    assert content.count("(fp_poly") == 1
+    assert "(xy 0 0) (xy 2 0) (xy 2 1) (xy 0 1)" in content
+    assert "(layer F.Paste) (width 0))" in content
+    assert "fp_line" not in content
+
+
+@pytest.mark.parametrize("layer, width", [("3", "0"), ("5", "0.3937")])
+def test_other_rectangles_are_drawn_with_lines(layer, width):
+    content = rectangle(layer, width)
+
+    assert "fp_line" in content
+    assert "fp_poly" not in content
 
 
 def test_polygon_with_many_points_is_not_filled():

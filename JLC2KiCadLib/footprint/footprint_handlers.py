@@ -1,7 +1,7 @@
 import json
 import logging
 import re
-from math import acos, cos, pi, pow, radians, sin, sqrt
+from math import acos, cos, degrees, pi, radians, sin, sqrt
 
 from KicadModTree import (
     Arc,
@@ -12,7 +12,6 @@ from KicadModTree import (
     RectFill,
     RectLine,
     Text,
-    Vector2D,
 )
 
 from .model3d import (
@@ -61,9 +60,26 @@ layer_correspondance = {
     "101": "Cmts.User",  # EasyEDA "Component marking layer"
 }
 
+# Layers on which the size of a filled shape is the size of the copper, of the stencil
+# opening or of the solder mask opening
+EXACT_LAYERS = ("F.Cu", "B.Cu", "F.Paste", "B.Paste", "F.Mask", "B.Mask")
+
 
 def mil2mm(data):
     return float(data) / 3.937
+
+
+def _filled_polygon(points, layer):
+    """
+    Create a filled polygon.
+
+    EasyEDA fills the shape without any line around it, while KicadModTree adds a line
+    when no width is given. On the paste layer it is 0.15 mm wide, which makes the
+    stencil openings 0.075 mm larger on each side.
+    """
+    return Polygon(
+        nodes=points, layer=layer, width=0 if layer in EXACT_LAYERS else None
+    )
 
 
 def h_TRACK(data, kicad_mod, footprint_info):
@@ -297,29 +313,19 @@ def h_ARC(data, kicad_mod, footprint_info):
     )
     footprint_info.courtyard.add_line([start, *arc_points], width, data[1])
 
-    if sweep_flag == 0:
-        start, end = end, start
+    # KiCad only draws arcs of circles
+    radius = sqrt(abs(radius_x * radius_y))
+    arc = _get_svg_arc(
+        *start, radius, radius, rotation, large_arc_flag, sweep_flag, *end
+    )
+    if arc is None:
+        kicad_mod.append(Line(start=start, end=end, width=width, layer=layer))
+        return
 
-    # find the midpoint of start and end
-    mid = [(start[0] + end[0]) / 2, (start[1] + end[1]) / 2]
-    # create vector from start to mid:
-    vec1 = Vector2D(mid[0] - start[0], mid[1] - start[1])
-
-    # create vector that's normal to vec1:
-    length_squared = radius_x * radius_y - pow(vec1.distance_to((0, 0)), 2)
-    if length_squared < 0:
-        length_squared = 0
-        large_arc_flag = 1
-
-    vec2 = vec1.rotate(-90) if large_arc_flag == 1 else vec1.rotate(90)
-
-    magnitude = sqrt(vec2[0] ** 2 + vec2[1] ** 2)
-    vec2 = Vector2D(vec2[0] / magnitude, vec2[1] / magnitude)
-
-    length = sqrt(length_squared)
-    cen = Vector2D(mid) + vec2 * length
-
-    kicad_mod.append(Arc(start=start, end=end, width=width, center=cen, layer=layer))
+    center, _, _, angle = arc
+    kicad_mod.append(
+        Arc(center=center, start=start, angle=degrees(angle), width=width, layer=layer)
+    )
 
 
 def h_CIRCLE(data, kicad_mod, footprint_info):
@@ -371,8 +377,37 @@ def svg_arc_to_points(x1, y1, rx, ry, rotation, large_arc_flag, sweep_flag, x2, 
     # Handle degenerate cases
     if x1 == x2 and y1 == y2:
         return []
-    if rx == 0 or ry == 0:
+
+    arc = _get_svg_arc(x1, y1, rx, ry, rotation, large_arc_flag, sweep_flag, x2, y2)
+    if arc is None:
         return [(x2, y2)]
+
+    (cx, cy), (rx, ry), theta1, dtheta = arc
+    cos_rot = cos(radians(rotation))
+    sin_rot = sin(radians(rotation))
+
+    # Generate points along the arc (adaptive resolution)
+    num_segments = max(8, int(abs(dtheta) / (2 * pi) * 32))
+
+    points = []
+    for i in range(1, num_segments + 1):  # Skip first point (it's the current position)
+        angle = theta1 + dtheta * i / num_segments
+        x = cx + rx * cos(angle) * cos_rot - ry * sin(angle) * sin_rot
+        y = cy + rx * cos(angle) * sin_rot + ry * sin(angle) * cos_rot
+        points.append((x, y))
+
+    return points
+
+
+def _get_svg_arc(x1, y1, rx, ry, rotation, large_arc_flag, sweep_flag, x2, y2):
+    """
+    Return the center, the radii, the start angle and the angle of a SVG arc, or None if
+    it is a line. The angles are in radians, and positive in the direction of the clock.
+
+    The arguments are the same as `svg_arc_to_points`.
+    """
+    if rx == 0 or ry == 0:
+        return None
 
     rx = abs(rx)
     ry = abs(ry)
@@ -404,7 +439,7 @@ def svg_arc_to_points(x1, y1, rx, ry, rotation, large_arc_flag, sweep_flag, x2, 
     # Calculate center
     denom = rx_sq * y1_prime_sq + ry_sq * x1_prime_sq
     if denom == 0:
-        return [(x2, y2)]
+        return None
 
     sign = -1 if large_arc_flag == sweep_flag else 1
     sq = max(0, (rx_sq * ry_sq - rx_sq * y1_prime_sq - ry_sq * x1_prime_sq) / denom)
@@ -443,17 +478,7 @@ def svg_arc_to_points(x1, y1, rx, ry, rotation, large_arc_flag, sweep_flag, x2, 
     elif sweep_flag == 1 and dtheta < 0:
         dtheta += 2 * pi
 
-    # Generate points along the arc (adaptive resolution)
-    num_segments = max(8, int(abs(dtheta) / (2 * pi) * 32))
-
-    points = []
-    for i in range(1, num_segments + 1):  # Skip first point (it's the current position)
-        angle = theta1 + dtheta * i / num_segments
-        x = cx + rx * cos(angle) * cos_rot - ry * sin(angle) * sin_rot
-        y = cy + rx * cos(angle) * sin_rot + ry * sin(angle) * cos_rot
-        points.append((x, y))
-
-    return points
+    return (cx, cy), (rx, ry), theta1, dtheta
 
 
 def h_SOLIDREGION(data, kicad_mod, footprint_info):
@@ -522,7 +547,7 @@ def h_SOLIDREGION(data, kicad_mod, footprint_info):
         footprint_info.courtyard.add_polygon(
             points, None if layer == "Edge.Cuts" else data[0]
         )
-        kicad_mod.append(Polygon(nodes=points, layer=layer))
+        kicad_mod.append(_filled_polygon(points, layer))
 
 
 def h_SVGNODE(data, kicad_mod, footprint_info):
@@ -630,7 +655,12 @@ def h_RECT(data, kicad_mod, footprint_info):
         [(x1, y1), (x2, y1), (x2, y2), (x1, y2)], data[4]
     )
 
-    if width == 0:
+    if width == 0 and layer in EXACT_LAYERS:
+        # filled, RectFill would draw it with lines that are larger than the rectangle
+        kicad_mod.append(
+            _filled_polygon([(x1, y1), (x2, y1), (x2, y2), (x1, y2)], layer)
+        )
+    elif width == 0:
         # filled:
         kicad_mod.append(
             RectFill(
