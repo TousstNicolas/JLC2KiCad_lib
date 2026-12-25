@@ -15,7 +15,18 @@ from KicadModTree import (
     Vector2D,
 )
 
-from .model3d import get_model_origin, get_obj_model, get_StepModel, get_WrlModel
+from .model3d import (
+    get_model_origin,
+    get_obj_faces,
+    get_obj_model,
+    get_obj_points,
+    get_step_model,
+    get_StepModel,
+    get_WrlModel,
+    is_same_model,
+)
+from .model_orientation import is_already_rotated
+from .step_reader import get_step_faces, get_step_points
 
 __all__ = [
     "handlers",
@@ -526,34 +537,53 @@ def h_SVGNODE(data, kicad_mod, footprint_info):
     if not footprint_info.models:
         return ()
 
-    obj_model = get_obj_model(data["attrs"]["uuid"])
-    x, y, z = get_model_origin(
-        obj_model,
-        center=get_outline_center(data),
-        bottom=float(data["attrs"]["z"]),
-        rotation=data["attrs"]["c_rotation"],
-    )
+    uuid = data["attrs"]["uuid"]
+    center = get_outline_center(data)
+    bottom = float(data["attrs"]["z"])
+    rotation = data["attrs"]["c_rotation"]
+    obj_model = get_obj_model(uuid)
+    obj_points = get_obj_points(obj_model)
 
-    if "STEP" in footprint_info.models:
-        get_StepModel(
-            component_uuid=data["attrs"]["uuid"],
-            footprint_info=footprint_info,
-            kicad_mod=kicad_mod,
-            translationX=x,
-            translationY=y,
-            translationZ=z,
-            rotation=data["attrs"]["c_rotation"],
+    step_model = get_step_model(uuid) if "STEP" in footprint_info.models else None
+    if step_model is not None:
+        # The STEP model does not always have the same origin as the OBJ one, nor the
+        # same dimensions or the same orientation
+        step_text = step_model.decode(errors="replace")
+        step_points = get_step_points(step_text)
+        step_rotation = rotation
+        if step_points and obj_points and not is_same_model(step_points, obj_points):
+            if is_already_rotated(
+                get_step_faces(step_text), get_obj_faces(obj_model), rotation
+            ):
+                step_rotation = "0,0,0"
+            logging.warning(
+                "The STEP model is not the one that EasyEDA displays, check its "
+                f"orientation (rotation : {step_rotation}, EasyEDA : {rotation})"
+            )
+
+        x, y, z = get_model_origin(
+            step_points or obj_points, center, bottom, step_rotation, obj_points
         )
-
-    if "WRL" in footprint_info.models:
-        get_WrlModel(
-            component_uuid=data["attrs"]["uuid"],
+        get_StepModel(
+            component_uuid=uuid,
             footprint_info=footprint_info,
             kicad_mod=kicad_mod,
             translationX=x,
             translationY=y,
             translationZ=z,
-            rotation=data["attrs"]["c_rotation"],
+            rotation=step_rotation,
+            step_model=step_model,
+        )
+    if "WRL" in footprint_info.models:
+        x, y, z = get_model_origin(obj_points, center, bottom, rotation)
+        get_WrlModel(
+            component_uuid=uuid,
+            footprint_info=footprint_info,
+            kicad_mod=kicad_mod,
+            translationX=x,
+            translationY=y,
+            translationZ=z,
+            rotation=rotation,
             obj_model=obj_model,
         )
 
