@@ -1,27 +1,14 @@
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import requests
-from KicadModTree import Footprint, KicadFileHandler, Pad, RectLine, Text, Translation
+from KicadModTree import Footprint, KicadFileHandler, Pad, Text, Translation
 
 from .. import helper
+from .courtyard import Courtyard, get_clearance
 from .footprint_handlers import handlers, mil2mm
-
-# Courtyard generation constants.
-# EasyEDA footprint data does not include courtyard information, so a
-# courtyard is approximated the same way KiCad's own EasyEDA importer does:
-# by inflating the bounding box of the copper/fab/paste/mask/edge-cuts
-# graphics by a flat clearance and snapping the resulting rectangle to the
-# standard KiCad courtyard grid.
-CRTYD_CLEARANCE = 0.25  # mm
-CRTYD_WIDTH = 0.05  # mm, matches KLC_CRTYD_WIDTH
-CRTYD_GRID = 0.01  # mm, matches KLC_CRTYD_GRID
-
-
-def _snap_to_grid(value, grid=CRTYD_GRID):
-    return round(round(value / grid) * grid, 6)
 
 
 class FootprintFileHandler(KicadFileHandler):
@@ -43,19 +30,6 @@ class FootprintFileHandler(KicadFileHandler):
 
 @dataclass
 class FootprintInfo:
-    max_X: float = -10000
-    max_Y: float = -10000
-    min_X: float = 10000
-    min_Y: float = 10000
-    # Bounding box restricted to layers relevant to courtyard generation
-    # (F.Cu, B.Cu, F.Paste, B.Paste, F.Mask, B.Mask, F.Fab, Edge.Cuts).
-    # Kept separate from min_X/max_X/min_Y/max_Y above, which are used for
-    # reference/value/user text placement and are updated from a broader
-    # (and inconsistent) set of shapes, including silkscreen.
-    crtyd_max_X: float = -10000
-    crtyd_max_Y: float = -10000
-    crtyd_min_X: float = 10000
-    crtyd_min_Y: float = 10000
     footprint_name: str = ""
     output_dir: str = ""
     footprint_lib: str = ""
@@ -63,12 +37,8 @@ class FootprintInfo:
     model_dir: str = ""
     origin: tuple = (0, 0)
     models: str = ""
-
-    def has_crtyd_bounds(self):
-        return (
-            self.crtyd_min_X <= self.crtyd_max_X
-            and self.crtyd_min_Y <= self.crtyd_max_Y
-        )
+    # shapes that define the courtyard
+    courtyard: Courtyard = field(default_factory=Courtyard)
 
 
 def create_footprint(
@@ -88,6 +58,7 @@ def create_footprint(
         datasheet_link,
         footprint_shape,
         translation,
+        prefix,
     ) = get_footprint_info(footprint_component_uuid)
 
     if skip_existing and os.path.isfile(
@@ -109,6 +80,7 @@ def create_footprint(
         model_dir=model_dir,
         origin=translation,
         models=models,
+        courtyard=Courtyard(get_clearance(footprint_name, prefix)),
     )
 
     # for each line in data : use the appropriate handler
@@ -129,58 +101,26 @@ def create_footprint(
     else:
         kicad_mod.setAttribute("smd")
 
-    kicad_mod.insert(Translation(-mil2mm(translation[0]), -mil2mm(translation[1])))
+    origin = (mil2mm(translation[0]), mil2mm(translation[1]))
+    kicad_mod.insert(Translation(-origin[0], -origin[1]))
 
-    # Translate the footprint max and min values to the origin
-    footprint_info.max_X -= mil2mm(translation[0])
-    footprint_info.max_Y -= mil2mm(translation[1])
-    footprint_info.min_X -= mil2mm(translation[0])
-    footprint_info.min_Y -= mil2mm(translation[1])
-
-    if footprint_info.has_crtyd_bounds():
-        footprint_info.crtyd_max_X -= mil2mm(translation[0])
-        footprint_info.crtyd_max_Y -= mil2mm(translation[1])
-        footprint_info.crtyd_min_X -= mil2mm(translation[0])
-        footprint_info.crtyd_min_Y -= mil2mm(translation[1])
-
-        # EasyEDA footprint data does not include courtyard information (see
-        # https://github.com/TousstNicolas/JLC2KiCad_lib/issues/76), so a
-        # courtyard is approximated by inflating the bounding box of the
-        # copper/fab/paste/mask/edge-cuts graphics by a flat clearance and
-        # snapping the resulting rectangle to the standard KiCad courtyard
-        # grid. This mirrors the approach used by KiCad's own EasyEDA
-        # importer.
-        crtyd_start = [
-            _snap_to_grid(footprint_info.crtyd_min_X - CRTYD_CLEARANCE),
-            _snap_to_grid(footprint_info.crtyd_min_Y - CRTYD_CLEARANCE),
-        ]
-        crtyd_end = [
-            _snap_to_grid(footprint_info.crtyd_max_X + CRTYD_CLEARANCE),
-            _snap_to_grid(footprint_info.crtyd_max_Y + CRTYD_CLEARANCE),
-        ]
-        kicad_mod.append(
-            RectLine(
-                start=crtyd_start,
-                end=crtyd_end,
-                width=CRTYD_WIDTH,
-                layer="F.CrtYd",
-            )
-        )
-    else:
+    # The courtyard is not translated with the shapes added by the handlers
+    courtyard = footprint_info.courtyard.draw(origin)
+    for node in courtyard:
+        kicad_mod.append(node)
+    if not courtyard:
         logging.warning(
-            f"footprint {footprint_name}: no copper/fab/paste/mask/edge-cuts "
-            "shapes found, skipping courtyard generation"
+            f"footprint {footprint_name}: no pad or component body found, "
+            "skipping courtyard generation"
         )
 
     # set general values
+    above, center, below = footprint_info.courtyard.text_positions(courtyard, origin)
     kicad_mod.append(
         Text(
             type="reference",
             text="REF**",
-            at=[
-                (footprint_info.min_X + footprint_info.max_X) / 2,
-                footprint_info.min_Y - 2,
-            ],
+            at=above,
             layer="F.SilkS",
         )
     )
@@ -188,10 +128,7 @@ def create_footprint(
         Text(
             type="user",
             text="${REFERENCE}",
-            at=[
-                (footprint_info.min_X + footprint_info.max_X) / 2,
-                (footprint_info.min_Y + footprint_info.max_Y) / 2,
-            ],
+            at=center,
             layer="F.Fab",
         )
     )
@@ -199,10 +136,7 @@ def create_footprint(
         Text(
             type="value",
             text=footprint_name,
-            at=[
-                (footprint_info.min_X + footprint_info.max_X) / 2,
-                footprint_info.max_Y + 2,
-            ],
+            at=below,
             layer="F.Fab",
         )
     )
@@ -233,7 +167,7 @@ def get_footprint_info(footprint_component_uuid):
             "create_footprint error. Requests returned with error code "
             f"{response.status_code}"
         )
-        return ("", None, "", (0, 0))
+        return ("", None, "", (0, 0), "")
 
     footprint_shape = data["result"]["dataStr"]["shape"]
     x = data["result"]["dataStr"]["head"]["x"]
@@ -261,4 +195,10 @@ def get_footprint_info(footprint_component_uuid):
             "'NoName'."
         )
 
-    return (footprint_name, datasheet_link, footprint_shape, (x, y))
+    return (
+        footprint_name,
+        datasheet_link,
+        footprint_shape,
+        (x, y),
+        c_para.get("pre") or "",
+    )
