@@ -11,7 +11,7 @@ its pads, plus a clearance (https://klc.kicad.org/footprint/f5/f5.3/).
 """
 
 import re
-from math import cos, pi, radians, sin
+from math import cos, hypot, pi, radians, sin
 from unittest.mock import patch
 
 import pytest
@@ -63,7 +63,7 @@ def circle(radius, center=(0, 0)):
     ]
 
 
-def corners(nodes):
+def corners(nodes, slanted=False):
     """Check that the lines make a single closed outline, and return its corners"""
     assert nodes
     for before, node in zip([nodes[-1], *nodes[:-1]], nodes):
@@ -71,7 +71,7 @@ def corners(nodes):
         assert node.layer == "F.CrtYd"
         assert node.width == 0.05
         # horizontal or vertical
-        assert (node.start_pos.x == node.end_pos.x) != (
+        assert slanted or (node.start_pos.x == node.end_pos.x) != (
             node.start_pos.y == node.end_pos.y
         )
     points = [(node.end_pos.x, node.end_pos.y) for node in nodes]
@@ -209,11 +209,73 @@ class TestBody:
         assert len(corners(courtyard.draw())) == 4
 
     def test_mostly_empty_slanted_body(self):
-        """The outline must contain the slanted edges"""
+        """The outline follows the slanted edges, without cutting them"""
         courtyard = Courtyard()
         courtyard.add_polygon([(0, 0), (10, 0), (0, 10)], BODY)
 
-        assert bounds(courtyard.draw()) == (-0.25, -0.25, 10.25, 10.25)
+        points = corners(courtyard.draw(), slanted=True)
+
+        assert {(-0.25, -0.25), (10.25, -0.25), (-0.25, 10.25)} <= set(points)
+        assert len(points) == 5
+        assert 10.5 <= min(x + y for x, y in points if min(x, y) > 0) <= 11.1
+
+    @pytest.mark.parametrize("turned", [False, True])
+    def test_curves_do_not_make_steps(self, turned):
+        """
+        Body of the inductor C19632966 : a circle, with a pad at the end of two corners
+        """
+        courtyard = Courtyard()
+        angles = [radians(a) for a in range(-45, 46, 9)]
+        arc = [(7.5 * sin(a), -7.5 * cos(a)) for a in angles]
+        body = [(-9.3, -1.5), *arc, (9.3, -1.5)]
+        body += [(-x, -y) for x, y in body]
+        pads = [((-8.4, 0), (3.4, 2.9)), ((8.4, 0), (3.4, 2.9))]
+        if turned:
+            body = [(-y, x) for x, y in body]
+            pads = [((-y, x), (height, width)) for (x, y), (width, height) in pads]
+        courtyard.add_polygon(body, BODY)
+        for at, size in pads:
+            courtyard.add_pad(at, size)
+
+        points = corners(courtyard.draw(), slanted=True)
+
+        assert len(points) == 8
+        xs, ys = zip(*points)
+        size = (10.35, 7.75) if not turned else (7.75, 10.35)
+        assert (max(xs), max(ys)) == size and (min(xs), min(ys)) == (-size[0], -size[1])
+        # the clearance is kept all around the body
+        for (x1, y1), (x2, y2) in zip([points[-1], *points[:-1]], points):
+            length = hypot(x2 - x1, y2 - y1)
+            for x, y in body:
+                distance = ((x2 - x1) * (y - y1) - (y2 - y1) * (x - x1)) / length
+                assert distance > 0.25 - 0.005
+
+    def test_only_the_slanted_steps_are_replaced(self):
+        """The tab of a SOT-89 has cut corners, but the step next to it is a real one"""
+        courtyard = Courtyard()
+        courtyard.add_polygon(rectangle(0, -2.3, 2.5, 2.3), BODY)
+        tab = [(-0.5, -0.4), (-0.4, -0.6), (-0.2, -0.75), (0.1, -0.85), (2, -0.85)]
+        courtyard.add_polygon(tab + [(2, 0), (2, 0.85), (-0.5, 0.85)], PINS)
+        assert len(corners(courtyard.draw())) == 8
+
+        courtyard = Courtyard()
+        courtyard.add_polygon(rectangle(0, -2.3, 2.5, 2.3), BODY)
+        tab = [(-1.5, -0.2), (-1.3, -0.5), (-1.0, -0.8), (-0.6, -1), (2, -1), (3, -0.2)]
+        courtyard.add_polygon(tab + [(3, 0.2), (2, 1), (-1.5, 1)], PINS)
+        points = corners(courtyard.draw(), slanted=True)
+        assert {(-0.25, -2.55), (-0.25, -1.25)} <= set(points)
+
+    def test_nearly_vertical_edges_are_not_slanted(self):
+        """The side of the card holder C266612 is 0.1mm larger at its bottom"""
+        courtyard = Courtyard()
+        side = [(10, 0), (10.1, 4), (10.4, 4.3), (10.8, 4.7), (11.2, 5.2), (11.2, 9)]
+        slot = [(8, 9), (8, 5), (2, 5), (2, 9)]
+        courtyard.add_polygon([(0, 0), *side, *slot, (0, 9)], BODY)
+
+        points = corners(courtyard.draw(), slanted=True)
+
+        # long vertical edge, up to where the side is really slanted
+        assert sum(10.35 <= x <= 10.45 and y in (-0.25, 3.75) for x, y in points) == 2
 
     @pytest.mark.parametrize(
         "size, clearance", [(1.0, 0.15), (1.4, 0.15), (1.6, 0.25), (5, 0.25)]

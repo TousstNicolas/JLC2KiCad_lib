@@ -11,14 +11,17 @@ in https://klc.kicad.org/footprint/f5/f5.3/ :
 2. The rectangles are merged. The gaps that are too narrow to be used by another
    component, such as the ones between the pins, are filled. The free space in the
    corners is not part of the courtyard.
-3. The outline of the result is drawn. A circle is used instead for the round
-   components, if it takes less space.
+3. The outline of the result is drawn. The steps that the rectangles make along the
+   slanted edges are replaced by a line around them. A circle is used instead of the
+   outline for the round components, if it takes less space.
 
 Texts, silkscreen and pin 1 markers are not part of the component, and are ignored.
 """
 
 import re
-from math import ceil, cos, hypot, pi, radians, sin
+from fractions import Fraction
+from itertools import combinations
+from math import ceil, cos, floor, hypot, pi, radians, sin
 
 from KicadModTree import Circle, Line
 
@@ -70,6 +73,10 @@ PREFIX_CLEARANCES = {
 MIN_GAP = 150
 # Edges that are closer than this are aligned, to avoid useless small steps
 MIN_STEP = 10
+# Edges with a smaller slope (3 degrees) are considered as horizontal or vertical
+MIN_SLOPE = 0.05
+# Number of slices used to follow the slanted edges of a shape
+SLICES = 20
 
 # Smaller circles (mm) are pin 1 markers, not the outline of a component
 MARKER_RADIUS = 0.5
@@ -100,6 +107,7 @@ class Courtyard:
     def __init__(self, clearance=None):
         self.clearance = clearance
         self.rects = []  # (min_x, min_y, max_x, max_y) of the pads, holes, pins...
+        self.slopes = []  # corners of the rects that follow a slanted edge
         self.bodies = []  # points of the polygons that describe the component body
         self.fallback = {layer: [] for layer in FALLBACK_LAYERS}
         self.annotations = []  # drawings that say nothing about the component
@@ -122,7 +130,9 @@ class Courtyard:
         if layer == BODY_LAYER:
             self.bodies.append(points)
         elif layer is None or layer in LAND_LAYERS:
-            self.rects += _polygon_to_rects(points)
+            rects, slopes = _polygon_to_rects(points)
+            self.rects += rects
+            self.slopes += slopes
         elif layer in self.fallback:
             self.fallback[layer].append(_bounds(points))
 
@@ -174,7 +184,11 @@ class Courtyard:
         def to_grid(rect):
             return tuple(round((v - origin[i % 2]) / GRID) for i, v in enumerate(rect))
 
-        body = [to_grid(r) for points in self.bodies for r in _polygon_to_rects(points)]
+        body, slopes = [], list(self.slopes)
+        for points in self.bodies:
+            body_rects, body_slopes = _polygon_to_rects(points)
+            body += [to_grid(rect) for rect in body_rects]
+            slopes += body_slopes
         clearance = self.clearance or CLEARANCE
         if body:
             min_x, min_y, max_x, max_y = _union(body)
@@ -194,7 +208,16 @@ class Courtyard:
             [
                 (r[0] - clearance, r[1] - clearance, r[2] + clearance, r[3] + clearance)
                 for r in rects
-            ]
+            ],
+            [
+                (
+                    to_grid(corner)[0] + side_x * clearance,
+                    to_grid(corner)[1] + side_y * clearance,
+                    side_x,
+                    side_y,
+                )
+                for corner, side_x, side_y in slopes
+            ],
         )
 
         if len(self.bodies) == 1 and _is_round(self.bodies[0]):
@@ -291,11 +314,19 @@ def _is_round(points):
     return len(points) >= 16 and min(distances) > 0.97 * max(distances)
 
 
+def _is_slope(width, height):
+    width, height = abs(width), abs(height)
+    return min(width, height) > MIN_SLOPE * max(width, height)
+
+
 def _polygon_to_rects(points):
     """
-    Return rectangles that cover a polygon.
+    Return rectangles that cover a polygon, and the corners of them that follow a
+    slanted edge.
 
-    They match exactly the polygons that only have horizontal and vertical edges.
+    The rectangles match exactly the polygons that only have horizontal and vertical
+    edges. The corners are ((x, y), side_x, side_y), the sides being -1 for the left and
+    top ones of the rectangle and 1 for the right and bottom ones.
     """
     bounds = _bounds(points)
     edges = [(points[i - 1], point) for i, point in enumerate(points)]
@@ -306,11 +337,20 @@ def _polygon_to_rects(points):
     if is_slanted and _area(points) > 0.75 * box_area:
         # Round, or rectangle with cut corners. Following it would make a lot of steps
         # without freeing any usable space.
-        return [bounds]
+        return [bounds], []
 
-    # Cut the polygon in horizontal slices, with no point inside a slice
-    rects = []
-    ys = sorted({p[1] for p in points})
+    # Cut the polygon in horizontal slices, with no point inside a slice. They must be
+    # thin to follow the slanted edges.
+    rects, slopes = [], []
+    ys = {p[1] for p in points}
+    for (x1, y1), (x2, y2) in edges:
+        if _is_slope(x2 - x1, y2 - y1):
+            cuts = (
+                bounds[1] + (bounds[3] - bounds[1]) * i / SLICES
+                for i in range(1, SLICES)
+            )
+            ys |= {y for y in cuts if min(y1, y2) < y < max(y1, y2)}
+    ys = sorted(ys)
     for top, bottom in zip(ys[:-1], ys[1:]):
         sides = []
         for (x1, y1), (x2, y2) in edges:
@@ -320,8 +360,12 @@ def _polygon_to_rects(points):
                 sides.append((at_top + at_bottom, at_top, at_bottom))
         sides.sort()
         for left, right in zip(sides[::2], sides[1::2]):
-            rects.append((min(left[1:]), top, max(right[1:]), bottom))
-    return rects or [bounds]
+            rect = (min(left[1:]), top, max(right[1:]), bottom)
+            rects.append(rect)
+            for x, side_x, side in ((rect[0], -1, left), (rect[2], 1, right)):
+                if _is_slope(side[2] - side[1], bottom - top):
+                    slopes += [((x, top), side_x, -1), ((x, bottom), side_x, 1)]
+    return rects or [bounds], slopes
 
 
 def _align(values):
@@ -365,11 +409,131 @@ def _connected_cells(grid, start):
     return found
 
 
-def _outline(rects):
+def _distance(point, line):
+    """Distance of a point to a line, positive if it is outside (outline clockwise)"""
+    (x1, y1), (x2, y2) = line
+    cross = (y2 - y1) * (point[0] - x1) - (x2 - x1) * (point[1] - y1)
+    return cross / hypot(x2 - x1, y2 - y1)
+
+
+def _line_ends(line, first, last):
+    """
+    Return the points where a line that goes around the steps between two corners starts
+    and ends, in line with the edges before the first one and after the last one.
+
+    They are rounded towards the outside, so that the clearance is never reduced.
+    """
+    (x1, y1), (x2, y2) = line
+    dx, dy = x2 - x1, y2 - y1
+
+    def x_at(y, up):
+        return (ceil if up else floor)(x1 + Fraction((y - y1) * dx, dy))
+
+    def y_at(x, up):
+        return (ceil if up else floor)(y1 + Fraction((x - x1) * dy, dx))
+
+    if dx * dy > 0:  # top right or bottom left : the edge before is horizontal
+        return (x_at(first[1], dx > 0), first[1]), (last[0], y_at(last[0], dy < 0))
+    return (first[0], y_at(first[0], dy > 0)), (x_at(last[1], dx < 0), last[1])
+
+
+def _line_around(points):
+    """
+    Return the line around the corners of some steps that leaves the most space outside.
+
+    A 45° one is preferred, unless it leaves much less space.
+    """
+
+    def space(line):
+        (x1, y1), (x2, y2) = line
+        is_45 = abs(x2 - x1) == abs(y2 - y1)
+        (x1, y1), (x2, y2) = _line_ends(line, points[0], points[-1])
+        return abs((x2 - x1) * (y2 - y1)) * (1.25 if is_45 else 1)
+
+    way_x = 1 if points[-1][0] > points[0][0] else -1
+    way_y = 1 if points[-1][1] > points[0][1] else -1
+    lines = [((x, y), (x + way_x, y + way_y)) for x, y in points]
+    lines += combinations(points, 2)
+    return max(
+        (line for line in lines if all(_distance(p, line) <= 0 for p in points)),
+        key=space,
+    )
+
+
+def _follow_slopes(corners, slopes):
+    """
+    Replace the steps of an outline that are made by a slanted edge, or by a curve, by a
+    single line around them.
+
+    corners are the points of the outline, clockwise, and slopes the ones of them that
+    follow a slanted edge.
+    """
+    count = len(corners)
+
+    def is_convex(i):
+        (x1, y1), (x2, y2), (x3, y3) = (corners[(i + k) % count] for k in (-1, 0, 1))
+        return (x2 - x1) * (y3 - y2) > (y2 - y1) * (x3 - x2)
+
+    def next_step(i, way):
+        """Index of the corner at the other side of the next step, None if no step"""
+        after = (i + 2 * way) % count
+        return after if not is_convex(i + way) and is_convex(after) else None
+
+    def is_slope(i):
+        if i is None or i in replaced:
+            return False
+        return is_convex(i) and corners[i] in slopes
+
+    lines = {}  # start and end of the lines, by index of the first corner they replace
+    replaced = set()
+    for index in range(count):
+        if not is_slope(index) or is_slope(next_step(index, -1)):
+            continue
+        run = [index]
+        while is_slope(next_step(run[-1], 1)):
+            run.append(next_step(run[-1], 1))
+        if len(run) < 3:
+            continue
+        line = _line_around([corners[i] for i in run])
+
+        # Include the small steps next to the slope if they hardly move the line, as the
+        # one of a pad that is at the end of it
+        for way in (-1, 1):
+            while True:
+                end = run[0 if way < 0 else -1]
+                after = next_step(end, way)
+                if after is None or after in replaced:
+                    break
+                size = max(abs(u - v) for u, v in zip(corners[end], corners[after]))
+                if size >= MIN_GAP or _distance(corners[after], line) > MIN_STEP:
+                    break
+                run.insert(0 if way < 0 else len(run), after)
+                line = _line_around([corners[i] for i in run])
+
+        steps = {(run[0] + i) % count for i in range(2 * len(run) - 1)}
+        min_x, min_y, max_x, max_y = _bounds([corners[run[0]], corners[run[-1]]])
+        if any(
+            min_x <= x <= max_x and min_y <= y <= max_y
+            for i, (x, y) in enumerate(corners)
+            if i not in steps
+        ):
+            continue  # there is something else in front of the slope
+        lines[run[0]] = _line_ends(line, corners[run[0]], corners[run[-1]])
+        replaced |= steps
+
+    return [
+        point
+        for i, corner in enumerate(corners)
+        for point in lines.get(i, () if i in replaced else (corner,))
+    ]
+
+
+def _outline(rects, slopes=()):
     """
     Return the points of the outline of the merged rectangles.
 
-    The coordinates of the rectangles must be integers.
+    The coordinates of the rectangles must be integers. slopes are the corners of the
+    rectangles that follow a slanted edge, as (x, y, side_x, side_y).
     """
     # Edges are only moved outward, so that the clearance is never reduced
     lefts = _align(sorted(r[0] for r in rects))
@@ -433,4 +597,14 @@ def _outline(rects):
         before, after = path[i - 1], path[(i + 1) % len(path)]
         if before[0] != after[0] and before[1] != after[1]:
             corners.append((xs[point[0]], ys[point[1]]))
-    return corners
+
+    return _follow_slopes(
+        corners,
+        {
+            (
+                (lefts if side_x < 0 else rights)[x],
+                (tops if side_y < 0 else bottoms)[y],
+            )
+            for x, y, side_x, side_y in slopes
+        },
+    )
