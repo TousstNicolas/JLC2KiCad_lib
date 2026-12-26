@@ -111,6 +111,24 @@ def get_reference_prefix(package_pre, symbol_pre):
     return package_prefix
 
 
+def get_symbol_name(title):
+    """
+    Return the name of the KiCad symbol of a component, from its EasyEDA title.
+
+    The characters that KiCad does not allow in the name of a symbol are written the way
+    KiCad escapes them. The dot is allowed and is part of many part numbers (SMAJ5.0A).
+    """
+    return (
+        title.replace(" ", "_")
+        .replace("/", "{slash}")
+        .replace("\\", "{backslash}")
+        .replace("<", "{lt}")
+        .replace(">", "{gt}")
+        .replace(":", "{colon}")
+        .replace('"', "{dblquote}")
+    )
+
+
 def get_symbol_origin(symbol_data):
     """
     Return the (x, y) EasyEDA coordinates to use as the origin of the KiCad symbol, from
@@ -194,17 +212,7 @@ def create_symbol(
             ].get("pre"),
             symbol_pre=data["result"]["dataStr"]["head"]["c_para"].get("pre"),
         )
-        component_title = (
-            data["result"]["title"]
-            .replace(" ", "_")
-            .replace(".", "_")
-            .replace("/", "{slash}")
-            .replace("\\", "{backslash}")
-            .replace("<", "{lt}")
-            .replace(">", "{gt}")
-            .replace(":", "{colon}")
-            .replace('"', "{dblquote}")
-        )
+        component_title = get_symbol_name(data["result"]["title"])
 
         component_types_values = []
         for value_type in supported_value_types:
@@ -348,7 +356,8 @@ def update_library(
     with open(
         f"{output_dir}/{symbol_path}/{library_name}.kicad_sym", "rb+"
     ) as lib_file:
-        pattern = rf'  \(symbol "{component_title}" (\n|.)*?\n  \)'
+        # part numbers can hold characters that are special in a regex : "(", "+"...
+        pattern = rf'  \(symbol "{re.escape(component_title)}" (\n|.)*?\n  \)'
         file_content = lib_file.read().decode()
 
         if f'symbol "{component_title}"' in file_content:
@@ -364,7 +373,8 @@ def update_library(
             )
             sub = re.sub(
                 pattern=pattern,
-                repl=template_lib_component,
+                # a function, as the backslashes of a string would be interpreted
+                repl=lambda _: template_lib_component,
                 string=file_content,
                 flags=re.DOTALL,
                 count=1,
