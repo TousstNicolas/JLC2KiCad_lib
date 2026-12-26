@@ -143,10 +143,10 @@ def test_symbol_without_drawing():
         ("AR~part~0~0~id~0~M 0 0 L 10 0 L 10 20 Z~#880000", (0, -5.08, 2.54, 0)),
         # half circle, bulging upwards
         ("A~M -10 0 A 10 10 0 0 1 10 0~~#880000~1~0~none~id~0", (-2.54, 0, 2.54, 2.54)),
-        # over 180° KiCad may draw either part of the circle : both are kept
+        # over 180°, only the drawn part of the circle counts
         (
-            "A~M 0 -10 A 10 10 0 1 1 -10 0~~#880000~1~0~none~id~0",
-            (-2.54, -2.54, 2.54, 2.54),
+            "A~M -8 6 A 10 10 0 1 1 8 6~~#880000~1~0~none~id~0",
+            (-2.54, -1.524, 2.54, 2.54),
         ),
     ],
 )

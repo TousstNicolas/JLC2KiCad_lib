@@ -23,6 +23,10 @@ supported_value_types = [
     "Frequency",
 ]  # define which attribute/value from JLCPCB/LCSC will be added in the "value" field
 
+# In EasyEDA units, 10 of them are 2.54 mm
+PIN_GRID = 5
+MAX_ORIGIN_DISTANCE = 100
+
 
 def extract_datasheet_link(data, fallback=""):
     """
@@ -107,6 +111,58 @@ def get_reference_prefix(package_pre, symbol_pre):
     return package_prefix
 
 
+def get_symbol_name(title):
+    """
+    Return the name of the KiCad symbol of a component, from its EasyEDA title.
+
+    The characters that KiCad does not allow in the name of a symbol are written the way
+    KiCad escapes them. The dot is allowed and is part of many part numbers (SMAJ5.0A).
+    """
+    return (
+        title.replace(" ", "_")
+        .replace("/", "{slash}")
+        .replace("\\", "{backslash}")
+        .replace("<", "{lt}")
+        .replace(">", "{gt}")
+        .replace(":", "{colon}")
+        .replace('"', "{dblquote}")
+    )
+
+
+def get_symbol_origin(symbol_data):
+    """
+    Return the (x, y) EasyEDA coordinates to use as the origin of the KiCad symbol, from
+    the "dataStr" of the EasyEDA symbol.
+
+    This is the origin given by EasyEDA, unless it is far away from the pins. The origin
+    is then a leftover of the EasyEDA canvas (e.g. C46550402, C3019067), and the center
+    of the pins is used instead.
+    """
+    origin = (symbol_data["head"]["x"], symbol_data["head"]["y"])
+
+    pins = [
+        (float(args[4]), float(args[5]))
+        for args in (line.split("~") for line in symbol_data["shape"])
+        if args[0] == "P"
+    ]
+    if not pins:
+        return origin
+
+    bounds = [(min(axis), max(axis)) for axis in zip(*pins)]
+    if all(
+        low - MAX_ORIGIN_DISTANCE <= position <= high + MAX_ORIGIN_DISTANCE
+        for position, (low, high) in zip(origin, bounds)
+    ):
+        return origin
+
+    # Stay a whole number of grid steps away from the first pin, to keep the pins on the
+    # KiCad grid
+    return tuple(
+        pin + round(((low + high) / 2 - pin) / PIN_GRID) * PIN_GRID
+        for pin, (low, high) in zip(pins[0], bounds)
+    )
+
+
 def create_symbol(
     symbol_component_uuid,
     footprint_name,
@@ -156,17 +212,7 @@ def create_symbol(
             ].get("pre"),
             symbol_pre=data["result"]["dataStr"]["head"]["c_para"].get("pre"),
         )
-        component_title = (
-            data["result"]["title"]
-            .replace(" ", "_")
-            .replace(".", "_")
-            .replace("/", "{slash}")
-            .replace("\\", "{backslash}")
-            .replace("<", "{lt}")
-            .replace(">", "{gt}")
-            .replace(":", "{colon}")
-            .replace('"', "{dblquote}")
-        )
+        component_title = get_symbol_name(data["result"]["title"])
 
         component_types_values = []
         for value_type in supported_value_types:
@@ -181,6 +227,9 @@ def create_symbol(
         if not ComponentName:
             ComponentName = component_title
             component_title += "_0"
+        else:
+            # a unit is named "GS8552-SR.1" by EasyEDA, and "GS8552-SR_1" by KiCad
+            component_title = re.sub(r"\.(\d+)$", r"_\1", component_title)
         if (
             len(symbol_component_uuid) >= 2
             and component_uuid == symbol_component_uuid[0]
@@ -197,6 +246,7 @@ def create_symbol(
 
         kicad_symbol.drawing += f'''\n    (symbol "{component_title}_1"'''
 
+        translation = get_symbol_origin(data["result"]["dataStr"])
         for line in symbol_shape:
             args = [i for i in line.split("~")]  # split arguments
             model = args[0]
@@ -206,10 +256,7 @@ def create_symbol(
             else:
                 handlers.get(model)(
                     data=args[1:],
-                    translation=(
-                        data["result"]["dataStr"]["head"]["x"],
-                        data["result"]["dataStr"]["head"]["y"],
-                    ),
+                    translation=translation,
                     kicad_symbol=kicad_symbol,
                 )
         kicad_symbol.drawing += """\n    )"""
@@ -312,7 +359,8 @@ def update_library(
     with open(
         f"{output_dir}/{symbol_path}/{library_name}.kicad_sym", "rb+"
     ) as lib_file:
-        pattern = rf'  \(symbol "{component_title}" (\n|.)*?\n  \)'
+        # part numbers can hold characters that are special in a regex : "(", "+"...
+        pattern = rf'  \(symbol "{re.escape(component_title)}" (\n|.)*?\n  \)'
         file_content = lib_file.read().decode()
 
         if f'symbol "{component_title}"' in file_content:
@@ -328,7 +376,8 @@ def update_library(
             )
             sub = re.sub(
                 pattern=pattern,
-                repl=template_lib_component,
+                # a function, as the backslashes of a string would be interpreted
+                repl=lambda _: template_lib_component,
                 string=file_content,
                 flags=re.DOTALL,
                 count=1,

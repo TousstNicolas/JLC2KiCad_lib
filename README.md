@@ -139,7 +139,7 @@ uv run pytest -m integration        # integration tests (requires network access
 ## Notes
 
 * Even so I tested the script on a lot of components, be careful and always check the output footprint and symbol.
-* EasyEDA does not provide courtyard data, so footprints now get an auto-generated approximate courtyard (`F.CrtYd`, 0.25mm clearance around the copper/fab/paste/mask/edge-cuts bounding box), mirroring the approach used by KiCad's own EasyEDA importer.
+* EasyEDA does not provide courtyard data, so footprints get an auto-generated courtyard (`F.CrtYd`). It follows the contour of the component body and its pads, with the clearance required by the [KiCad Library Convention](https://klc.kicad.org/footprint/f5/f5.3/): 0.5mm for connectors, crystals and canned capacitors, 1mm for BGAs, 0.15mm for the components smaller than 1.5mm and 0.25mm for the others. The kind of component is guessed from the name of its EasyEDA footprint, so check it if the clearance is important.
 * I consider this project completed. I will continue to maintain it if a bug report is filed, but I will not develop new functionality in the near future. If you feel that an important feature is missing, please open an issue to discuss it, then you can fork this project with a new branch before submitting a PR. 
 
 ## License 

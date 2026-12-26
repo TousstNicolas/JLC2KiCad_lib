@@ -1,7 +1,7 @@
 import json
 import logging
 import re
-from math import acos, cos, pi, pow, radians, sin, sqrt
+from math import acos, cos, degrees, pi, radians, sin, sqrt
 
 from KicadModTree import (
     Arc,
@@ -12,10 +12,20 @@ from KicadModTree import (
     RectFill,
     RectLine,
     Text,
-    Vector2D,
 )
 
-from .model3d import get_StepModel, get_WrlModel
+from .model3d import (
+    get_model_origin,
+    get_obj_faces,
+    get_obj_model,
+    get_obj_points,
+    get_step_model,
+    get_StepModel,
+    get_WrlModel,
+    is_same_model,
+)
+from .model_orientation import is_already_rotated
+from .step_reader import get_step_faces, get_step_points
 
 __all__ = [
     "handlers",
@@ -31,8 +41,6 @@ __all__ = [
     "h_TEXT",
     "mil2mm",
     "svg_arc_to_points",
-    "update_crtyd_bounds",
-    "CRTYD_RELEVANT_LAYERS",
 ]
 
 layer_correspondance = {
@@ -52,38 +60,26 @@ layer_correspondance = {
     "101": "Cmts.User",  # EasyEDA "Component marking layer"
 }
 
-
-# Layers considered when computing the courtyard bounding box. Pads and holes
-# are always relevant (they always touch copper/mask/paste), other shapes are
-# only relevant if drawn on one of these layers.
-CRTYD_RELEVANT_LAYERS = {
-    "F.Cu",
-    "B.Cu",
-    "F.Paste",
-    "B.Paste",
-    "F.Mask",
-    "B.Mask",
-    "F.Fab",
-    "Edge.Cuts",
-}
+# Layers on which the size of a filled shape is the size of the copper, of the stencil
+# opening or of the solder mask opening
+EXACT_LAYERS = ("F.Cu", "B.Cu", "F.Paste", "B.Paste", "F.Mask", "B.Mask")
 
 
 def mil2mm(data):
     return float(data) / 3.937
 
 
-def update_crtyd_bounds(footprint_info, layer, min_x, max_x, min_y, max_y):
+def _filled_polygon(points, layer):
     """
-    Update footprint_info's courtyard bounding box with the given extent, if
-    the given layer is relevant to courtyard generation.
-    """
-    if layer not in CRTYD_RELEVANT_LAYERS:
-        return
+    Create a filled polygon.
 
-    footprint_info.crtyd_min_X = min(footprint_info.crtyd_min_X, min_x)
-    footprint_info.crtyd_max_X = max(footprint_info.crtyd_max_X, max_x)
-    footprint_info.crtyd_min_Y = min(footprint_info.crtyd_min_Y, min_y)
-    footprint_info.crtyd_max_Y = max(footprint_info.crtyd_max_Y, max_y)
+    EasyEDA fills the shape without any line around it, while KicadModTree adds a line
+    when no width is given. On the paste layer it is 0.15 mm wide, which makes the
+    stencil openings 0.075 mm larger on each side.
+    """
+    return Polygon(
+        nodes=points, layer=layer, width=0 if layer in EXACT_LAYERS else None
+    )
 
 
 def h_TRACK(data, kicad_mod, footprint_info):
@@ -112,24 +108,9 @@ def h_TRACK(data, kicad_mod, footprint_info):
             logging.exception("footprint h_TRACK: layer correspondance not found")
             layer = "F.SilkS"
 
-        # update footprint borders
-        footprint_info.max_X = max(footprint_info.max_X, start[0], end[0])
-        footprint_info.min_X = min(footprint_info.min_X, start[0], end[0])
-        footprint_info.max_Y = max(footprint_info.max_Y, start[1], end[1])
-        footprint_info.min_Y = min(footprint_info.min_Y, start[1], end[1])
-
-        # update courtyard bounding box, if this shape is on a relevant layer
-        update_crtyd_bounds(
-            footprint_info,
-            layer,
-            min(start[0], end[0]),
-            max(start[0], end[0]),
-            min(start[1], end[1]),
-            max(start[1], end[1]),
-        )
-
         # append line to kicad_mod
         kicad_mod.append(Line(start=start, end=end, width=width, layer=layer))
+        footprint_info.courtyard.add_line([start, end], width, data[1])
 
 
 def h_PAD(data, kicad_mod, footprint_info):
@@ -225,7 +206,14 @@ def h_PAD(data, kicad_mod, footprint_info):
         points = []
         for i, coord in enumerate(data[9].split(" ")):
             points.append(mil2mm(coord) - at[i % 2])
-        primitives = [Polygon(nodes=zip(points[::2], points[1::2], strict=True))]
+        # EasyEDA gives the points once the pad is turned, but KiCad turns them with the
+        # pad, so they are turned back
+        cos_rot, sin_rot = cos(radians(rotation)), sin(radians(rotation))
+        nodes = [
+            (x * cos_rot - y * sin_rot, x * sin_rot + y * cos_rot)
+            for x, y in zip(points[::2], points[1::2], strict=True)
+        ]
+        primitives = [Polygon(nodes=nodes)]
         size = [0.1, 0.1]
 
         drill_size = 1 if drill_offset == 0 else [drill_diameter, drill_offset]
@@ -237,37 +225,17 @@ def h_PAD(data, kicad_mod, footprint_info):
         )
         shape = Pad.SHAPE_OVAL
 
-    # update footprint borders
-    footprint_info.max_X = max(footprint_info.max_X, at[0])
-    footprint_info.min_X = min(footprint_info.min_X, at[0])
-    footprint_info.max_Y = max(footprint_info.max_Y, at[1])
-    footprint_info.min_Y = min(footprint_info.min_Y, at[1])
-
-    # update courtyard bounding box. Pads always touch copper/mask/paste so
-    # they are always relevant, regardless of rotation. A conservative
-    # (rotation-independent) half-diagonal is used except for custom polygon
-    # pads, where the actual relative polygon extent is used instead.
-    if shape_type == "POLYGON" and primitives:
-        rel_x = points[0::2]
-        rel_y = points[1::2]
-        footprint_info.crtyd_min_X = min(
-            footprint_info.crtyd_min_X, at[0] + min(rel_x)
-        )
-        footprint_info.crtyd_max_X = max(
-            footprint_info.crtyd_max_X, at[0] + max(rel_x)
-        )
-        footprint_info.crtyd_min_Y = min(
-            footprint_info.crtyd_min_Y, at[1] + min(rel_y)
-        )
-        footprint_info.crtyd_max_Y = max(
-            footprint_info.crtyd_max_Y, at[1] + max(rel_y)
+    if shape_type == "POLYGON":
+        footprint_info.courtyard.add_polygon(
+            [
+                (at[0] + points[i], at[1] + points[i + 1])
+                for i in range(0, len(points) - 1, 2)
+            ]
         )
     else:
-        half_diag = sqrt((size[0] / 2) ** 2 + (size[1] / 2) ** 2)
-        footprint_info.crtyd_min_X = min(footprint_info.crtyd_min_X, at[0] - half_diag)
-        footprint_info.crtyd_max_X = max(footprint_info.crtyd_max_X, at[0] + half_diag)
-        footprint_info.crtyd_min_Y = min(footprint_info.crtyd_min_Y, at[1] - half_diag)
-        footprint_info.crtyd_max_Y = max(footprint_info.crtyd_max_Y, at[1] + half_diag)
+        footprint_info.courtyard.add_pad(
+            at, size, rotation, is_round=shape_type != "RECT"
+        )
 
     kicad_mod.append(
         Pad(
@@ -316,7 +284,7 @@ def h_ARC(data, kicad_mod, footprint_info):
     # Extract values
     start_x, start_y = float(match.group(1)), float(match.group(2))
     rx, ry = float(match.group(3)), float(match.group(4))
-    _ = float(match.group(5))  # rotation ?
+    rotation = float(match.group(5))
     large_arc_flag = int(match.group(6))
     sweep_flag = int(match.group(7))
     end_x, end_y = float(match.group(8)), float(match.group(9))
@@ -343,53 +311,28 @@ def h_ARC(data, kicad_mod, footprint_info):
             center = [start_x + radius, start_y]
         else:
             center = [start_x - radius, start_y]
-        update_crtyd_bounds(
-            footprint_info,
-            layer,
-            center[0] - radius,
-            center[0] + radius,
-            center[1] - radius,
-            center[1] + radius,
-        )
+        footprint_info.courtyard.add_circle(center, radius + width / 2, data[1])
         kicad_mod.append(Circle(center=center, radius=radius, width=width, layer=layer))
         return
 
-    if sweep_flag == 0:
-        start, end = end, start
-
-    # find the midpoint of start and end
-    mid = [(start[0] + end[0]) / 2, (start[1] + end[1]) / 2]
-    # create vector from start to mid:
-    vec1 = Vector2D(mid[0] - start[0], mid[1] - start[1])
-
-    # create vector that's normal to vec1:
-    length_squared = radius_x * radius_y - pow(vec1.distance_to((0, 0)), 2)
-    if length_squared < 0:
-        length_squared = 0
-        large_arc_flag = 1
-
-    vec2 = vec1.rotate(-90) if large_arc_flag == 1 else vec1.rotate(90)
-
-    magnitude = sqrt(vec2[0] ** 2 + vec2[1] ** 2)
-    vec2 = Vector2D(vec2[0] / magnitude, vec2[1] / magnitude)
-
-    length = sqrt(length_squared)
-    cen = Vector2D(mid) + vec2 * length
-
-    # conservative (safe upper bound) courtyard contribution: use the full
-    # circle bounding box around the arc's center, since computing the exact
-    # arc extent is unnecessary for this approximation
-    radius = max(radius_x, radius_y)
-    update_crtyd_bounds(
-        footprint_info,
-        layer,
-        cen[0] - radius,
-        cen[0] + radius,
-        cen[1] - radius,
-        cen[1] + radius,
+    arc_points = svg_arc_to_points(
+        *start, radius_x, radius_y, rotation, large_arc_flag, sweep_flag, *end
     )
+    footprint_info.courtyard.add_line([start, *arc_points], width, data[1])
 
-    kicad_mod.append(Arc(start=start, end=end, width=width, center=cen, layer=layer))
+    # KiCad only draws arcs of circles
+    radius = sqrt(abs(radius_x * radius_y))
+    arc = _get_svg_arc(
+        *start, radius, radius, rotation, large_arc_flag, sweep_flag, *end
+    )
+    if arc is None:
+        kicad_mod.append(Line(start=start, end=end, width=width, layer=layer))
+        return
+
+    center, _, _, angle = arc
+    kicad_mod.append(
+        Arc(center=center, start=start, angle=degrees(angle), width=width, layer=layer)
+    )
 
 
 def h_CIRCLE(data, kicad_mod, footprint_info):
@@ -418,15 +361,7 @@ def h_CIRCLE(data, kicad_mod, footprint_info):
         )
         layer = "F.SilkS"
 
-    update_crtyd_bounds(
-        footprint_info,
-        layer,
-        center[0] - radius,
-        center[0] + radius,
-        center[1] - radius,
-        center[1] + radius,
-    )
-
+    footprint_info.courtyard.add_circle(center, radius + width / 2, data[4])
     kicad_mod.append(Circle(center=center, radius=radius, width=width, layer=layer))
 
 
@@ -449,8 +384,37 @@ def svg_arc_to_points(x1, y1, rx, ry, rotation, large_arc_flag, sweep_flag, x2, 
     # Handle degenerate cases
     if x1 == x2 and y1 == y2:
         return []
-    if rx == 0 or ry == 0:
+
+    arc = _get_svg_arc(x1, y1, rx, ry, rotation, large_arc_flag, sweep_flag, x2, y2)
+    if arc is None:
         return [(x2, y2)]
+
+    (cx, cy), (rx, ry), theta1, dtheta = arc
+    cos_rot = cos(radians(rotation))
+    sin_rot = sin(radians(rotation))
+
+    # Generate points along the arc (adaptive resolution)
+    num_segments = max(8, int(abs(dtheta) / (2 * pi) * 32))
+
+    points = []
+    for i in range(1, num_segments + 1):  # Skip first point (it's the current position)
+        angle = theta1 + dtheta * i / num_segments
+        x = cx + rx * cos(angle) * cos_rot - ry * sin(angle) * sin_rot
+        y = cy + rx * cos(angle) * sin_rot + ry * sin(angle) * cos_rot
+        points.append((x, y))
+
+    return points
+
+
+def _get_svg_arc(x1, y1, rx, ry, rotation, large_arc_flag, sweep_flag, x2, y2):
+    """
+    Return the center, the radii, the start angle and the angle of a SVG arc, or None if
+    it is a line. The angles are in radians, and positive in the direction of the clock.
+
+    The arguments are the same as `svg_arc_to_points`.
+    """
+    if rx == 0 or ry == 0:
+        return None
 
     rx = abs(rx)
     ry = abs(ry)
@@ -482,7 +446,7 @@ def svg_arc_to_points(x1, y1, rx, ry, rotation, large_arc_flag, sweep_flag, x2, 
     # Calculate center
     denom = rx_sq * y1_prime_sq + ry_sq * x1_prime_sq
     if denom == 0:
-        return [(x2, y2)]
+        return None
 
     sign = -1 if large_arc_flag == sweep_flag else 1
     sq = max(0, (rx_sq * ry_sq - rx_sq * y1_prime_sq - ry_sq * x1_prime_sq) / denom)
@@ -521,17 +485,7 @@ def svg_arc_to_points(x1, y1, rx, ry, rotation, large_arc_flag, sweep_flag, x2, 
     elif sweep_flag == 1 and dtheta < 0:
         dtheta += 2 * pi
 
-    # Generate points along the arc (adaptive resolution)
-    num_segments = max(8, int(abs(dtheta) / (2 * pi) * 32))
-
-    points = []
-    for i in range(1, num_segments + 1):  # Skip first point (it's the current position)
-        angle = theta1 + dtheta * i / num_segments
-        x = cx + rx * cos(angle) * cos_rot - ry * sin(angle) * sin_rot
-        y = cy + rx * cos(angle) * sin_rot + ry * sin(angle) * cos_rot
-        points.append((x, y))
-
-    return points
+    return (cx, cy), (rx, ry), theta1, dtheta
 
 
 def h_SOLIDREGION(data, kicad_mod, footprint_info):
@@ -556,16 +510,11 @@ def h_SOLIDREGION(data, kicad_mod, footprint_info):
         params_str = match.group(2)
         params = [float(n) for n in number_pattern.findall(params_str)]
 
-        if cmd == "M":
-            # Move to: M x y
-            if len(params) >= 2:
-                current_pos = (params[0], params[1])
-                points.append(current_pos)
-
-        elif cmd == "L":
-            # Line to: L x y
-            if len(params) >= 2:
-                current_pos = (params[0], params[1])
+        if cmd in ("M", "L"):
+            # Move to: M x y, line to: L x y. Both can be followed by the
+            # coordinates of more lines: L x1 y1 x2 y2 ...
+            for i in range(0, len(params) - 1, 2):
+                current_pos = (params[i], params[i + 1])
                 points.append(current_pos)
 
         elif cmd == "A":
@@ -601,10 +550,11 @@ def h_SOLIDREGION(data, kicad_mod, footprint_info):
     points = [(mil2mm(p[0]), mil2mm(p[1])) for p in points]
 
     if points:
-        xs = [p[0] for p in points]
-        ys = [p[1] for p in points]
-        update_crtyd_bounds(footprint_info, layer, min(xs), max(xs), min(ys), max(ys))
-        kicad_mod.append(Polygon(nodes=points, layer=layer))
+        # a cutout of the board is always part of the component
+        footprint_info.courtyard.add_polygon(
+            points, None if layer == "Edge.Cuts" else data[0]
+        )
+        kicad_mod.append(_filled_polygon(points, layer))
 
 
 def h_SVGNODE(data, kicad_mod, footprint_info):
@@ -616,28 +566,77 @@ def h_SVGNODE(data, kicad_mod, footprint_info):
         logging.exception("footprint handler, h_SVGNODE : failed to parse json data")
         return ()
 
-    c_origin = data["attrs"]["c_origin"].split(",")
-    if "STEP" in footprint_info.models:
+    if not footprint_info.models:
+        return ()
+
+    uuid = data["attrs"]["uuid"]
+    center = get_outline_center(data)
+    bottom = float(data["attrs"]["z"])
+    rotation = data["attrs"]["c_rotation"]
+    obj_model = get_obj_model(uuid)
+    obj_points = get_obj_points(obj_model)
+
+    step_model = get_step_model(uuid) if "STEP" in footprint_info.models else None
+    if step_model is not None:
+        # The STEP model does not always have the same origin as the OBJ one, nor the
+        # same dimensions or the same orientation
+        step_text = step_model.decode(errors="replace")
+        step_points = get_step_points(step_text)
+        step_rotation = rotation
+        if step_points and obj_points and not is_same_model(step_points, obj_points):
+            if is_already_rotated(
+                get_step_faces(step_text), get_obj_faces(obj_model), rotation
+            ):
+                step_rotation = "0,0,0"
+            logging.warning(
+                "The STEP model is not the one that EasyEDA displays, check its "
+                f"orientation (rotation : {step_rotation}, EasyEDA : {rotation})"
+            )
+
+        x, y, z = get_model_origin(
+            step_points or obj_points, center, bottom, step_rotation, obj_points
+        )
         get_StepModel(
-            component_uuid=data["attrs"]["uuid"],
+            component_uuid=uuid,
             footprint_info=footprint_info,
             kicad_mod=kicad_mod,
-            translationX=float(c_origin[0]),
-            translationY=float(c_origin[1]),
-            translationZ=data["attrs"]["z"],
-            rotation=data["attrs"]["c_rotation"],
+            translationX=x,
+            translationY=y,
+            translationZ=z,
+            rotation=step_rotation,
+            step_model=step_model,
+        )
+    if "WRL" in footprint_info.models:
+        x, y, z = get_model_origin(obj_points, center, bottom, rotation)
+        get_WrlModel(
+            component_uuid=uuid,
+            footprint_info=footprint_info,
+            kicad_mod=kicad_mod,
+            translationX=x,
+            translationY=y,
+            translationZ=z,
+            rotation=rotation,
+            obj_model=obj_model,
         )
 
-    if "WRL" in footprint_info.models:
-        get_WrlModel(
-            component_uuid=data["attrs"]["uuid"],
-            footprint_info=footprint_info,
-            kicad_mod=kicad_mod,
-            translationX=float(c_origin[0]),
-            translationY=float(c_origin[1]),
-            translationZ=data["attrs"]["z"],
-            rotation=data["attrs"]["c_rotation"],
-        )
+
+def get_outline_center(data):
+    """
+    Return the center of the outline of the 3D model, in EasyEDA units.
+
+    It should be c_origin, but this one is wrong for some components : it can be more
+    than one meter away from the footprint (e.g. C20526).
+    """
+    xs, ys = [], []
+    for node in data.get("childNodes") or []:
+        points = node["attrs"].get("points", "").replace(",", " ").split()
+        xs += [float(x) for x in points[0::2]]
+        ys += [float(y) for y in points[1::2]]
+
+    if not xs or not ys:
+        return tuple(float(coord) for coord in data["attrs"]["c_origin"].split(","))
+
+    return (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
 
 
 def h_VIA(data, kicad_mod, footprint_info):
@@ -657,16 +656,18 @@ def h_RECT(data, kicad_mod, footprint_info):
     width = mil2mm(data[7])
     layer = layer_correspondance[data[4]]
 
-    update_crtyd_bounds(
-        footprint_info,
-        layer,
-        min(start[0], end[0]),
-        max(start[0], end[0]),
-        min(start[1], end[1]),
-        max(start[1], end[1]),
+    x1, y1 = start[0] - width / 2, start[1] - width / 2
+    x2, y2 = end[0] + width / 2, end[1] + width / 2
+    footprint_info.courtyard.add_polygon(
+        [(x1, y1), (x2, y1), (x2, y2), (x1, y2)], data[4]
     )
 
-    if width == 0:
+    if width == 0 and layer in EXACT_LAYERS:
+        # filled, RectFill would draw it with lines that are larger than the rectangle
+        kicad_mod.append(
+            _filled_polygon([(x1, y1), (x2, y1), (x2, y2), (x1, y2)], layer)
+        )
+    elif width == 0:
         # filled:
         kicad_mod.append(
             RectFill(
@@ -691,12 +692,7 @@ def h_HOLE(data, kicad_mod, footprint_info):
     at = [mil2mm(data[0]), mil2mm(data[1])]
     radius = mil2mm(data[2])
 
-    # Holes are always relevant to courtyard generation (they always
-    # correspond to a physical hole in the board, regardless of layer).
-    footprint_info.crtyd_min_X = min(footprint_info.crtyd_min_X, at[0] - radius)
-    footprint_info.crtyd_max_X = max(footprint_info.crtyd_max_X, at[0] + radius)
-    footprint_info.crtyd_min_Y = min(footprint_info.crtyd_min_Y, at[1] - radius)
-    footprint_info.crtyd_max_Y = max(footprint_info.crtyd_max_Y, at[1] + radius)
+    footprint_info.courtyard.add_circle(at, radius)
 
     kicad_mod.append(
         Pad(
@@ -713,11 +709,13 @@ def h_HOLE(data, kicad_mod, footprint_info):
 
 
 def h_TEXT(data, kicad_mod, footprint_info):
+    at = [mil2mm(data[1]), mil2mm(data[2])]
+    footprint_info.courtyard.add_text(at, data[9])
     kicad_mod.append(
         Text(
             type="user",
             text=data[9],
-            at=[mil2mm(data[1]), mil2mm(data[2])],
+            at=at,
             layer="F.SilkS",
         )
     )
