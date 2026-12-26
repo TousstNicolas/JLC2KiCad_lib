@@ -206,7 +206,14 @@ def h_PAD(data, kicad_mod, footprint_info):
         points = []
         for i, coord in enumerate(data[9].split(" ")):
             points.append(mil2mm(coord) - at[i % 2])
-        primitives = [Polygon(nodes=zip(points[::2], points[1::2], strict=True))]
+        # EasyEDA gives the points once the pad is turned, but KiCad turns them with the
+        # pad, so they are turned back
+        cos_rot, sin_rot = cos(radians(rotation)), sin(radians(rotation))
+        nodes = [
+            (x * cos_rot - y * sin_rot, x * sin_rot + y * cos_rot)
+            for x, y in zip(points[::2], points[1::2], strict=True)
+        ]
+        primitives = [Polygon(nodes=nodes)]
         size = [0.1, 0.1]
 
         drill_size = 1 if drill_offset == 0 else [drill_diameter, drill_offset]

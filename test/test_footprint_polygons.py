@@ -7,15 +7,23 @@ texts under them.
 
 The filled regions of EasyEDA have no line. The ones on the copper, paste and mask
 layers must not get one, as it would make them larger.
+
+The points of the polygon pads are already turned in EasyEDA, but KiCad turns them again.
 """
 
 import re
+from math import cos, radians, sin
 
 import pytest
 from KicadModTree import Footprint, Pad, Polygon
 
 from JLC2KiCadLib.footprint.footprint import FootprintFileHandler, FootprintInfo
-from JLC2KiCadLib.footprint.footprint_handlers import h_RECT, h_SOLIDREGION, mil2mm
+from JLC2KiCadLib.footprint.footprint_handlers import (
+    h_PAD,
+    h_RECT,
+    h_SOLIDREGION,
+    mil2mm,
+)
 
 SQUARE = [(0, 0), (1, 0), (1, 1), (0, 1)]
 
@@ -133,3 +141,27 @@ def test_custom_pad_is_untouched():
 
     assert "(gr_poly" in content
     assert "fill" not in content
+
+@pytest.mark.parametrize("rotation", [0, 45, 90, 180, 270])
+def test_polygon_pad_is_turned_only_once(rotation):
+    """The copper drawn by KiCad must be at the points given by EasyEDA"""
+    points = [(4020, 2996), (4040, 2998), (4040, 3002), (4020, 3004)]
+    nodes = " ".join(f"{x} {y}" for x, y in points)
+    kicad_mod = Footprint("test")
+    data = ["POLYGON", "4024", "3000", "8", "20", "1", "", "2", "0", nodes]
+    h_PAD([*data, str(rotation), "gge1", "0"], kicad_mod, FootprintInfo())
+
+    (pad,) = kicad_mod.getNormalChilds()
+    assert pad.rotation == rotation
+    # KiCad turns the points counterclockwise, with the Y axis downwards
+    cos_rot, sin_rot = cos(radians(rotation)), sin(radians(rotation))
+    (polygon,) = pad.primitives
+    copper = [
+        (
+            pad.at.x + node.x * cos_rot + node.y * sin_rot,
+            pad.at.y - node.x * sin_rot + node.y * cos_rot,
+        )
+        for node in polygon.nodes
+    ]
+    for drawn, point in zip(copper, points, strict=True):
+        assert drawn == pytest.approx([mil2mm(v) for v in point], abs=1e-5)
