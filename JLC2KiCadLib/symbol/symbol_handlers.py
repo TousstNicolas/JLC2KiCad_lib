@@ -13,6 +13,9 @@ ABSOLUTE_OFFSET_Y = -63.5
 # of exactly 180°. The arcs over this angle are therefore drawn as two smaller ones.
 MAX_ARC_ANGLE = math.radians(175)
 
+# Line of a pin, e.g. "M 350 290 h 20" or "M350,290h20"
+PIN_LINE = re.compile(r"M\s*(-?[\d.]+)[\s,]+(-?[\d.]+)\s*([hv])\s*(-?[\d.]+)\s*$")
+
 __all__ = [
     "handlers",
     "h_R",
@@ -101,6 +104,30 @@ def h_E(data, translation, kicad_symbol):
       )"""
 
 
+def get_pin_rotation(data):
+    """
+    Return the direction of a pin, from its connection point to the body of the symbol.
+
+    It is read from the line of the pin, which can start at either of its ends. The
+    rotation that EasyEDA gives is the opposite one for some components (e.g. C89358),
+    so it is only used if there is no such line.
+    """
+    line = PIN_LINE.search(data[8])
+    if not line or not float(line[4]):
+        return (int(data[5]) + 180) % 360 if data[5] else 180
+
+    length = float(line[4])
+    start = float(line[1]), float(line[2])
+    connection_point = float(data[3]), float(data[4])
+    starts_at_body = math.dist(start, connection_point) > abs(length) / 2
+
+    # The y axis points down in EasyEDA, up in the KiCad symbols
+    rotation = 0 if line[3] == "h" else 270
+    if (length < 0) != starts_at_body:
+        rotation = (rotation + 180) % 360
+    return rotation
+
+
 def h_P(data, translation, kicad_symbol):
     """
     Add Pin to the symbol
@@ -153,7 +180,7 @@ def h_P(data, translation, kicad_symbol):
     x1 = round(mil2mm(float(data[3]) - translation[0]), 3)
     y1 = round(-mil2mm(float(data[4]) - translation[1]), 3)
 
-    rotation = (int(data[5]) + 180) % 360 if data[5] else 180
+    rotation = get_pin_rotation(data)
 
     if rotation == 0 or rotation == 180:
         length = round(mil2mm(abs(float(data[8].split("h")[-1]))), 3)
