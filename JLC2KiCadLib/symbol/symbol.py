@@ -227,6 +227,9 @@ def create_symbol(
         if not ComponentName:
             ComponentName = component_title
             component_title += "_0"
+        else:
+            # a unit is named "GS8552-SR.1" by EasyEDA, and "GS8552-SR_1" by KiCad
+            component_title = re.sub(r"\.(\d+)$", r"_\1", component_title)
         if (
             len(symbol_component_uuid) >= 2
             and component_uuid == symbol_component_uuid[0]

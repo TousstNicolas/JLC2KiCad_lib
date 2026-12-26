@@ -1,11 +1,17 @@
 """
-Unit tests for the names of the symbols, and for the update of a symbol that is
-already in the library, whatever the characters of its name are.
+Unit tests for the names of the symbols and of their units, and for the update of a
+symbol that is already in the library, whatever the characters of its name are.
 """
+
+import json
+import re
+from types import SimpleNamespace
 
 import pytest
 
+from JLC2KiCadLib.symbol import symbol as symbol_module
 from JLC2KiCadLib.symbol.symbol import (
+    create_symbol,
     get_symbol_name,
     template_lib_footer,
     template_lib_header,
@@ -29,6 +35,46 @@ from JLC2KiCadLib.symbol.symbol import (
 )
 def test_get_symbol_name(title, expected):
     assert get_symbol_name(title) == expected
+
+
+@pytest.mark.parametrize(
+    "titles, expected",
+    [
+        pytest.param(["MT3904"], ["MT3904", "MT3904_0_1"], id="one unit"),
+        pytest.param(
+            ["24.243.1"], ["24.243.1", "24.243.1_0_1"], id="C7437321 one unit, dots"
+        ),
+        pytest.param(
+            ["GS8552-SR", "GS8552-SR.1", "GS8552-SR.2"],
+            ["GS8552-SR", "GS8552-SR_1_1", "GS8552-SR_2_1"],
+            id="C157716 two units",
+        ),
+        pytest.param(
+            ["LM2.5", "LM2.5.1", "LM2.5.2"],
+            ["LM2.5", "LM2.5_1_1", "LM2.5_2_1"],
+            id="two units, dots",
+        ),
+    ],
+)
+def test_names_of_the_units(monkeypatch, tmp_path, titles, expected):
+    """KiCad names the units <name of the symbol>_<unit>_<style>"""
+
+    def get(url, **_):
+        head = {"x": 0, "y": 0, "c_para": {"pre": "U?"}}
+        data = {
+            "title": titles[int(url.split("/")[-1])],
+            "packageDetail": {"dataStr": {"head": head}},
+            "dataStr": {"head": head, "shape": []},
+        }
+        content = json.dumps({"result": data}).encode()
+        return SimpleNamespace(status_code=200, content=content)
+
+    monkeypatch.setattr(symbol_module.requests, "get", get)
+    uuids = [str(i) for i in range(len(titles))]
+    create_symbol(uuids, "lib:fp", "", "lib", "symbol", str(tmp_path), "C1", False)
+
+    content = (tmp_path / "symbol" / "lib.kicad_sym").read_text()
+    assert re.findall(r'\(symbol "(.*?)"', content) == expected
 
 
 def symbol(name, content):
